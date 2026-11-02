@@ -1,19 +1,27 @@
+import contextvars
 import logging
 import sys
-import contextvars
 
 import structlog
 
 from app.core.config import settings
+from app.core.pii_scrubber import scrub_pii
 
 # Context variable for request ID
-request_id_ctx_var: contextvars.ContextVar[str] = contextvars.ContextVar("request_id", default="unknown")
+request_id_ctx_var: contextvars.ContextVar = contextvars.ContextVar("request_id", default="unknown")
+
+# Context variable for tenant ID
+tenant_id_ctx_var: contextvars.ContextVar = contextvars.ContextVar("tenant_id", default="unknown")
+
+# Context variable for user ID
+user_id_ctx_var: contextvars.ContextVar = contextvars.ContextVar("user_id", default="unknown")
 
 
 def setup_logging() -> None:
     log_level = getattr(logging, settings.LOG_LEVEL.upper(), logging.INFO)
 
     shared_processors = [
+        scrub_pii,
         structlog.contextvars.merge_contextvars,
         structlog.stdlib.add_logger_name,
         structlog.stdlib.add_log_level,

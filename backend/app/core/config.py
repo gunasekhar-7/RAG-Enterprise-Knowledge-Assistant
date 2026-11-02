@@ -1,8 +1,8 @@
 
+import urllib.parse
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
-import urllib.parse
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -16,7 +16,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=str(ENV_FILE) if ENV_FILE.exists() else '.env',
         env_file_encoding='utf-8',
-        extra='forbid',
+        extra='ignore',
     )
 
     # --- Application ---
@@ -64,6 +64,13 @@ class Settings(BaseSettings):
     LLM_MODEL: str = Field(default='gpt-4o-mini')
     LLM_TEMPERATURE: float = Field(default=0.1)
     LLM_MAX_TOKENS: int = Field(default=1024)
+    # Generation parameters for litellm
+    LLM_RETRY_ATTEMPTS: int = Field(default=3)
+    LLM_RETRY_BACKOFF_MULTIPLIER: float = Field(default=1.0)
+    LLM_RETRY_MIN_WAIT_SECONDS: int = Field(default=2)
+    LLM_RETRY_MAX_WAIT_SECONDS: int = Field(default=10)
+    LLM_CIRCUIT_BREAKER_FAILURES: int = Field(default=5)
+    LLM_CIRCUIT_BREAKER_RESET_SECONDS: int = Field(default=300)
 
     # --- RAG Parameters ---
     CHUNK_SIZE: int = Field(default=512)
@@ -102,8 +109,10 @@ class Settings(BaseSettings):
     RATE_LIMIT_UPLOAD_TENANT: int = Field(default=50)
     RATE_LIMIT_UPLOAD_IP: int = Field(default=20)
 
-    # Auth login rate limits
+    # Auth login rate limits (IP only)
     RATE_LIMIT_AUTH_IP: int = Field(default=10)
+    # Auth refresh rate limits (IP only)
+    RATE_LIMIT_AUTH_REFRESH_IP: int = Field(default=10)
 
     @field_validator('JWT_ALGORITHM')
     @classmethod
@@ -119,7 +128,7 @@ class Settings(BaseSettings):
         if self.DATABASE_URL is not None:
             # If DATABASE_URL is explicitly provided, use it as-is
             return self
-        
+
         # Check if we have all required POSTGRES fields
         if not all([
             self.POSTGRES_USER,
@@ -131,7 +140,7 @@ class Settings(BaseSettings):
             # If we don't have all POSTGRES fields and no DATABASE_URL, that's an error
             # But we'll let the individual field validators handle missing required fields
             return self
-        
+
         # Construct DATABASE_URL from POSTGRES_* fields
         # URL encode the credentials to handle special characters
         user = urllib.parse.quote_plus(self.POSTGRES_USER)
@@ -139,10 +148,10 @@ class Settings(BaseSettings):
         host = self.POSTGRES_HOST
         port = str(self.POSTGRES_PORT)
         db = self.POSTGRES_DB
-        
+
         # Use asyncpg dialect for SQLAlchemy
         self.DATABASE_URL = f'postgresql+asyncpg://{user}:{password}@{host}:{port}/{db}'
-        
+
         return self
 
 

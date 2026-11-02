@@ -41,8 +41,7 @@ export const Login: React.FC = () => {
 
       setAuth(token, userRes.data);
       navigate(from, { replace: true });
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    } catch (err: any) {
+        } catch (err: any) {
       setError(err.response?.data?.detail || 'Login failed. Please try again.');
     } finally {
       setIsLoading(false);

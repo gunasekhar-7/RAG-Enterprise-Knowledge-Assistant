@@ -1,4 +1,5 @@
 import asyncio
+
 import structlog
 from sentence_transformers import SentenceTransformer
 

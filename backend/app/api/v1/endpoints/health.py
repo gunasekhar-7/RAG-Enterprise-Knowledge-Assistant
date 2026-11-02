@@ -36,7 +36,7 @@ async def check_health(db: AsyncSession = Depends(get_db_session)):  # type: ign
 
     # Check Redis
     try:
-        r = redis_async.from_url(settings.REDIS_URL)
+        r = await redis_async.from_url(settings.REDIS_URL)
         await r.ping()
         await r.aclose()
         components["redis"] = "ok"

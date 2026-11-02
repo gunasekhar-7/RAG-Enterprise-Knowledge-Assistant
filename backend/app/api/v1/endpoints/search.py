@@ -1,3 +1,4 @@
+import time
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
@@ -6,12 +7,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies.auth import get_current_user, get_tenant_filters
 from app.api.dependencies.rate_limit_checker import check_search_limit
-from app.core.exceptions import (
-    EmptyQueryError,
-    RetrievalError,
-    InvalidFiltersError,
-    EmbeddingError,
-)
+from app.core.exceptions import EmbeddingError, EmptyQueryError, InvalidFiltersError, RetrievalError
+from app.core.logging_utils import correlate_log
+from app.core.metrics import API_REQUEST_COUNT, RETRIEVAL_LATENCY
 from app.db.session import get_db_session
 from app.models.user import UserResponse
 from app.rag import RankedContext
@@ -49,6 +47,10 @@ async def direct_search(  # type: ignore
     if not req.query or not req.query.strip():
         raise EmptyQueryError()
 
+    # Start timing the retrieval operation
+    start_time = time.time()
+    architecture = "hybrid"
+
     try:
         embedder = await EmbedderFactory.get_embedder()
     except Exception as e:
@@ -71,7 +73,20 @@ async def direct_search(  # type: ignore
             **(req.filters or {}),
             **tenant_filters,
         }
-        return await retriever.retrieve(req.query, top_k=req.top_k, filters=combined_filters)
+
+        # Execute retrieval with latency tracking
+        with RETRIEVAL_LATENCY.labels(architecture=architecture).time():
+            result = await retriever.retrieve(req.query, top_k=req.top_k, filters=combined_filters)
+
+        # Record API request metric
+        endpoint = request.url.path
+        method = request.method
+        API_REQUEST_COUNT.labels(endpoint=endpoint, method=method, status_code="200").inc()
+
+        # Correlate the log with request ID
+        correlate_log(None, "info", {"event": "search_completed", "architecture": architecture})
+
+        return result
     except ValueError as e:
         raise InvalidFiltersError(message="Invalid filter parameters", details={"error": str(e)})
     except Exception as e:

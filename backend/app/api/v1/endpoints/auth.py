@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from uuid import uuid4
 
@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies.auth import get_current_user
-from app.api.dependencies.rate_limit_checker import check_auth_limit
+from app.api.dependencies.rate_limit_checker import check_auth_limit, check_auth_refresh_limit
 from app.core.config import settings
 from app.core.security import (
     create_access_token,
@@ -83,7 +83,7 @@ async def login_access_token(  # type: ignore
         user_id=user.id,
         jti=refresh_jti,
         family_id=refresh_family_id,
-        expires_at=refresh_payload["exp"],
+        expires_at=datetime.fromtimestamp(refresh_payload["exp"], tz=UTC),
         token_hash=_hash_token(refresh_token),
     )
     db.add(refresh_token_record)
@@ -112,6 +112,7 @@ async def refresh_access_token(  # type: ignore
     request: Request,
     response: Response,
     db: AsyncSession = Depends(get_db_session),
+    _: None = Depends(check_auth_refresh_limit),
 ):
     """
     Refresh access token using refresh token.
@@ -159,7 +160,7 @@ async def refresh_access_token(  # type: ignore
             detail="Token reuse detected. Please log in again.",
         )
 
-    if stored_token.expires_at < datetime.now(timezone.utc):
+    if stored_token.expires_at < datetime.now(UTC):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Refresh token expired",
@@ -173,7 +174,7 @@ async def refresh_access_token(  # type: ignore
         )
 
     # 5. Rotate: revoke old token, issue new access + refresh tokens
-    stored_token.revoked_at = datetime.now(timezone.utc)
+    stored_token.revoked_at = datetime.now(UTC)
 
     # Issue new tokens with same family_id for rotation tracking
     token_data = {
@@ -197,7 +198,7 @@ async def refresh_access_token(  # type: ignore
         user_id=stored_token.user_id,
         jti=new_refresh_jti,
         family_id=stored_token.family_id,  # Same family for rotation tracking
-        expires_at=new_refresh_payload["exp"],
+        expires_at=datetime.fromtimestamp(new_refresh_payload["exp"], tz=UTC),
         token_hash=_hash_token(new_refresh_token),
     )
     db.add(new_refresh_token_record)
@@ -239,7 +240,7 @@ async def logout(  # type: ignore
             result = await db.execute(stmt)
             stored_token = result.scalar_one_or_none()
             if stored_token:
-                stored_token.revoked_at = datetime.now(timezone.utc)
+                stored_token.revoked_at = datetime.now(UTC)
                 await db.commit()
         except jwt.InvalidTokenError:
             pass  # Ignore invalid tokens on logout
@@ -261,7 +262,6 @@ async def _revoke_token_family(db: AsyncSession, family_id: str | None) -> None:
     """Revoke all tokens in a family (used on reuse detection)."""
     if not family_id:
         return
-    from datetime import timezone
     stmt = select(RefreshTokenModel).where(
         RefreshTokenModel.family_id == family_id,
         RefreshTokenModel.revoked_at.is_(None),
@@ -269,10 +269,9 @@ async def _revoke_token_family(db: AsyncSession, family_id: str | None) -> None:
     result = await db.execute(stmt)
     tokens = result.scalars().all()
     for token in tokens:
-        token.revoked_at = datetime.now(timezone.utc)
+        token.revoked_at = datetime.now(UTC)
     await db.commit()
 
 
 # Import at bottom to avoid circular imports
-from datetime import datetime, timezone
 import jwt

@@ -10,12 +10,12 @@ Provides:
 
 import uuid
 from enum import Enum
-from typing import Any, Optional
+from typing import Any
 
-from pydantic import BaseModel, Field
+import structlog
 from fastapi import HTTPException, Request, status
 from fastapi.responses import JSONResponse
-import structlog
+from pydantic import BaseModel, Field
 
 from app.core.config import settings
 
@@ -95,7 +95,7 @@ class AppError(Exception):
         message: str,
         error_code: ErrorCode = ErrorCode.INTERNAL_ERROR,
         status_code: int = status.HTTP_500_INTERNAL_SERVER_ERROR,
-        details: Optional[dict[str, Any]] = None,
+        details: dict[str, Any] | None = None,
         log_level: str = "error",
     ) -> None:
         super().__init__(message)
@@ -104,7 +104,7 @@ class AppError(Exception):
         self.status_code = status_code
         self.details = details or {}
         self.log_level = log_level
-        self.request_id: Optional[str] = None
+        self.request_id: str | None = None
 
     def to_dict(self, include_details: bool = True) -> dict[str, Any]:
         """Convert to dictionary for JSON serialization."""
@@ -130,7 +130,7 @@ class AuthenticationError(AppError):
         self,
         message: str = "Authentication failed",
         error_code: ErrorCode = ErrorCode.AUTH_INVALID_TOKEN,
-        details: Optional[dict[str, Any]] = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             message=message,
@@ -144,7 +144,7 @@ class AuthenticationError(AppError):
 class MissingTokenError(AuthenticationError):
     """Raised when Authorization header is missing."""
 
-    def __init__(self, details: Optional[dict[str, Any]] = None) -> None:
+    def __init__(self, details: dict[str, Any] | None = None) -> None:
         super().__init__(
             message="Missing authentication token",
             error_code=ErrorCode.AUTH_MISSING_TOKEN,
@@ -155,7 +155,7 @@ class MissingTokenError(AuthenticationError):
 class InvalidTokenError(AuthenticationError):
     """Raised when token format is invalid."""
 
-    def __init__(self, details: Optional[dict[str, Any]] = None) -> None:
+    def __init__(self, details: dict[str, Any] | None = None) -> None:
         super().__init__(
             message="Invalid token format",
             error_code=ErrorCode.AUTH_INVALID_TOKEN,
@@ -166,7 +166,7 @@ class InvalidTokenError(AuthenticationError):
 class ExpiredTokenError(AuthenticationError):
     """Raised when token has expired."""
 
-    def __init__(self, details: Optional[dict[str, Any]] = None) -> None:
+    def __init__(self, details: dict[str, Any] | None = None) -> None:
         super().__init__(
             message="Token has expired",
             error_code=ErrorCode.AUTH_EXPIRED_TOKEN,
@@ -177,7 +177,7 @@ class ExpiredTokenError(AuthenticationError):
 class InvalidSignatureError(AuthenticationError):
     """Raised when token signature verification fails."""
 
-    def __init__(self, details: Optional[dict[str, Any]] = None) -> None:
+    def __init__(self, details: dict[str, Any] | None = None) -> None:
         super().__init__(
             message="Invalid token signature",
             error_code=ErrorCode.AUTH_INVALID_SIGNATURE,
@@ -188,7 +188,7 @@ class InvalidSignatureError(AuthenticationError):
 class MissingClaimsError(AuthenticationError):
     """Raised when required JWT claims are missing."""
 
-    def __init__(self, missing_claim: str, details: Optional[dict[str, Any]] = None) -> None:
+    def __init__(self, missing_claim: str, details: dict[str, Any] | None = None) -> None:
         super().__init__(
             message=f"Token missing required claim: {missing_claim}",
             error_code=ErrorCode.AUTH_MISSING_CLAIMS,
@@ -199,7 +199,7 @@ class MissingClaimsError(AuthenticationError):
 class UserNotFoundError(AuthenticationError):
     """Raised when user from token doesn't exist in database."""
 
-    def __init__(self, user_id: str, details: Optional[dict[str, Any]] = None) -> None:
+    def __init__(self, user_id: str, details: dict[str, Any] | None = None) -> None:
         super().__init__(
             message="User not found",
             error_code=ErrorCode.AUTH_USER_NOT_FOUND,
@@ -213,8 +213,8 @@ class AuthorizationError(AppError):
     def __init__(
         self,
         message: str = "Insufficient permissions",
-        required_role: Optional[str] = None,
-        details: Optional[dict[str, Any]] = None,
+        required_role: str | None = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             message=message,
@@ -235,8 +235,8 @@ class ValidationError(AppError):
     def __init__(
         self,
         message: str = "Invalid input",
-        field: Optional[str] = None,
-        details: Optional[dict[str, Any]] = None,
+        field: str | None = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             message=message,
@@ -253,8 +253,8 @@ class SecurityViolationError(AppError):
     def __init__(
         self,
         message: str = "Request blocked by security policy",
-        violation_type: Optional[str] = None,
-        details: Optional[dict[str, Any]] = None,
+        violation_type: str | None = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             message=message,
@@ -277,8 +277,8 @@ class DocumentError(AppError):
         message: str,
         error_code: ErrorCode = ErrorCode.DOCUMENT_PARSING_FAILED,
         status_code: int = status.HTTP_400_BAD_REQUEST,
-        filename: Optional[str] = None,
-        details: Optional[dict[str, Any]] = None,
+        filename: str | None = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             message=message,
@@ -292,7 +292,7 @@ class DocumentError(AppError):
 class EmptyDocumentError(DocumentError):
     """Raised when uploaded document is empty."""
 
-    def __init__(self, filename: Optional[str] = None) -> None:
+    def __init__(self, filename: str | None = None) -> None:
         super().__init__(
             message="Document is empty",
             error_code=ErrorCode.DOCUMENT_EMPTY,
@@ -308,7 +308,7 @@ class DocumentTooLargeError(DocumentError):
         self,
         size_bytes: int,
         max_bytes: int,
-        filename: Optional[str] = None,
+        filename: str | None = None,
     ) -> None:
         super().__init__(
             message=f"Document size ({size_bytes} bytes) exceeds maximum ({max_bytes} bytes)",
@@ -325,8 +325,8 @@ class UnsupportedDocumentTypeError(DocumentError):
     def __init__(
         self,
         detected_type: str,
-        filename: Optional[str] = None,
-        allowed_types: Optional[list[str]] = None,
+        filename: str | None = None,
+        allowed_types: list[str] | None = None,
     ) -> None:
         super().__init__(
             message=f"Unsupported document type: {detected_type}",
@@ -342,8 +342,8 @@ class CorruptDocumentError(DocumentError):
 
     def __init__(
         self,
-        filename: Optional[str] = None,
-        reason: Optional[str] = None,
+        filename: str | None = None,
+        reason: str | None = None,
     ) -> None:
         super().__init__(
             message="Document appears to be corrupted",
@@ -360,7 +360,7 @@ class DuplicateDocumentError(DocumentError):
     def __init__(
         self,
         sha256_hash: str,
-        filename: Optional[str] = None,
+        filename: str | None = None,
     ) -> None:
         super().__init__(
             message="Document with identical content already exists",
@@ -376,8 +376,8 @@ class DocumentParsingError(DocumentError):
 
     def __init__(
         self,
-        filename: Optional[str] = None,
-        reason: Optional[str] = None,
+        filename: str | None = None,
+        reason: str | None = None,
     ) -> None:
         super().__init__(
             message="Failed to parse document",
@@ -400,7 +400,7 @@ class RAGError(AppError):
         message: str,
         error_code: ErrorCode = ErrorCode.RAG_RETRIEVAL_FAILED,
         status_code: int = status.HTTP_500_INTERNAL_SERVER_ERROR,
-        details: Optional[dict[str, Any]] = None,
+        details: dict[str, Any] | None = None,
         log_level: str = "error",
     ) -> None:
         super().__init__(
@@ -418,8 +418,8 @@ class EmbeddingError(RAGError):
     def __init__(
         self,
         message: str = "Failed to generate embeddings",
-        provider: Optional[str] = None,
-        details: Optional[dict[str, Any]] = None,
+        provider: str | None = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             message=message,
@@ -435,9 +435,9 @@ class LLMError(RAGError):
     def __init__(
         self,
         message: str = "LLM generation failed",
-        model: Optional[str] = None,
+        model: str | None = None,
         retryable: bool = False,
-        details: Optional[dict[str, Any]] = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         status_code = status.HTTP_503_SERVICE_UNAVAILABLE if retryable else status.HTTP_500_INTERNAL_SERVER_ERROR
         super().__init__(
@@ -454,8 +454,8 @@ class LLMRateLimitError(LLMError):
     def __init__(
         self,
         message: str = "LLM rate limit exceeded, please retry",
-        model: Optional[str] = None,
-        retry_after: Optional[int] = None,
+        model: str | None = None,
+        retry_after: int | None = None,
     ) -> None:
         super().__init__(
             message=message,
@@ -472,8 +472,8 @@ class LLMTimeoutError(LLMError):
     def __init__(
         self,
         message: str = "LLM request timed out",
-        model: Optional[str] = None,
-        timeout_seconds: Optional[float] = None,
+        model: str | None = None,
+        timeout_seconds: float | None = None,
     ) -> None:
         super().__init__(
             message=message,
@@ -490,8 +490,8 @@ class RetrievalError(RAGError):
     def __init__(
         self,
         message: str = "Document retrieval failed",
-        retriever_type: Optional[str] = None,
-        details: Optional[dict[str, Any]] = None,
+        retriever_type: str | None = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             message=message,
@@ -507,7 +507,7 @@ class RerankerError(RAGError):
     def __init__(
         self,
         message: str = "Reranking failed",
-        details: Optional[dict[str, Any]] = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             message=message,
@@ -548,7 +548,7 @@ class InvalidFiltersError(RAGError):
     def __init__(
         self,
         message: str = "Invalid filter parameters",
-        details: Optional[dict[str, Any]] = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             message=message,
@@ -571,7 +571,7 @@ class DatabaseError(AppError):
         message: str = "Database operation failed",
         error_code: ErrorCode = ErrorCode.DB_QUERY_FAILED,
         status_code: int = status.HTTP_500_INTERNAL_SERVER_ERROR,
-        details: Optional[dict[str, Any]] = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             message=message,
@@ -588,7 +588,7 @@ class DatabaseConnectionError(DatabaseError):
     def __init__(
         self,
         message: str = "Database connection failed",
-        details: Optional[dict[str, Any]] = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             message=message,
@@ -604,8 +604,8 @@ class DatabaseTimeoutError(DatabaseError):
     def __init__(
         self,
         message: str = "Database query timed out",
-        query_type: Optional[str] = None,
-        details: Optional[dict[str, Any]] = None,
+        query_type: str | None = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             message=message,
@@ -621,8 +621,8 @@ class ConstraintViolationError(DatabaseError):
     def __init__(
         self,
         message: str = "Database constraint violation",
-        constraint: Optional[str] = None,
-        details: Optional[dict[str, Any]] = None,
+        constraint: str | None = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             message=message,
@@ -638,8 +638,8 @@ class TransactionError(DatabaseError):
     def __init__(
         self,
         message: str = "Database transaction failed",
-        operation: Optional[str] = None,
-        details: Optional[dict[str, Any]] = None,
+        operation: str | None = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             message=message,
@@ -659,9 +659,9 @@ class ExternalServiceError(AppError):
     def __init__(
         self,
         message: str = "External service unavailable",
-        service: Optional[str] = None,
+        service: str | None = None,
         error_code: ErrorCode = ErrorCode.EXTERNAL_SERVICE_UNAVAILABLE,
-        details: Optional[dict[str, Any]] = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             message=message,
@@ -678,7 +678,7 @@ class ExternalServiceRateLimitError(ExternalServiceError):
     def __init__(
         self,
         service: str,
-        retry_after: Optional[int] = None,
+        retry_after: int | None = None,
     ) -> None:
         super().__init__(
             message=f"{service} rate limit exceeded",
@@ -695,7 +695,7 @@ class ExternalServiceTimeoutError(ExternalServiceError):
     def __init__(
         self,
         service: str,
-        timeout_seconds: Optional[float] = None,
+        timeout_seconds: float | None = None,
     ) -> None:
         super().__init__(
             message=f"{service} request timed out",
@@ -716,8 +716,8 @@ class ConfigurationError(AppError):
     def __init__(
         self,
         message: str = "Invalid configuration",
-        setting: Optional[str] = None,
-        details: Optional[dict[str, Any]] = None,
+        setting: str | None = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             message=message,
@@ -749,7 +749,7 @@ class ErrorResponse(BaseModel):
     error: str = Field(..., description="Error code identifier")
     message: str = Field(..., description="Human-readable error message")
     request_id: str = Field(..., description="Request ID for tracing")
-    details: Optional[dict[str, Any]] = Field(None, description="Additional error context")
+    details: dict[str, Any] | None = Field(None, description="Additional error context")
 
 
 class ErrorResponseList(BaseModel):

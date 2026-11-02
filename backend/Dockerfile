@@ -1,52 +1,43 @@
-# syntax=docker/dockerfile:1
-
-# Build stage
-FROM python:3.12-slim as builder
+# Multi-stage production Dockerfile for RAG Enterprise Knowledge Assistant
+FROM python:3.11-slim AS builder
 
 WORKDIR /app
 
-# Set environment variables
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    UV_SYSTEM_PYTHON=1
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
 
-# Install uv for fast dependency resolution
-RUN pip install uv
-
-# Copy requirements/pyproject files
 COPY requirements.txt pyproject.toml ./
+RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
 
-# Install dependencies into the system python (since we're in a container)
-RUN uv pip install --system -r requirements.txt
-
-# Final stage
-FROM python:3.12-slim
+# Final runtime image
+FROM python:3.11-slim AS runner
 
 WORKDIR /app
 
-# Create a non-root user for security
-RUN addgroup --system appgroup && adduser --system --group appuser
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -m -u 1000 appuser
 
-# Copy installed python packages from builder
-COPY --from=builder /usr/local/lib/python3.12/site-packages/ /usr/local/lib/python3.12/site-packages/
-COPY --from=builder /usr/local/bin/ /usr/local/bin/
+# Copy installed packages from builder stage
+COPY --from=builder /install /usr/local
 
-# Copy application code
-COPY ./app /app/app
-COPY ./scripts /app/scripts
+# Copy application source code
+COPY app ./app
+COPY alembic ./alembic
+COPY alembic.ini .
 
-# Set ownership
-RUN chown -R appuser:appgroup /app
+RUN chown -R appuser:appuser /app
 
-# Switch to non-root user
 USER appuser
 
-# Expose port
 EXPOSE 8000
 
-# Healthcheck
-HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PORT=8000
 
-# Command to run
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]

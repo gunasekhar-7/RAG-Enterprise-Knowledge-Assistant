@@ -1,69 +1,32 @@
 import structlog
 
-from app.core.exceptions import LLMError
-from app.rag.generator.base import BaseLLM, GenerationResult
-from app.rag.generator.context_manager import ContextFormatter
-from app.rag.generator.prompt import PromptBuilder
-from app.rag.retrieval.base import RetrievedContext
+from app.rag.generator.base import GenerationResult
+from app.rag.generator.citation_validation import validate_citations
 
 logger = structlog.get_logger(__name__)
 
 
 class GenerationPipeline:
-    """
-    Coordinates the final generation step of the RAG pipeline.
-    Takes the user query and the retrieved context, formats it safely,
-    constructs the robust system prompt, and yields the structured result.
-    """
-
-    def __init__(
-        self, llm: BaseLLM, context_formatter: ContextFormatter, prompt_builder: PromptBuilder
-    ):
+    def __init__(self, llm, context_formatter, prompt_builder):
         self.llm = llm
         self.context_formatter = context_formatter
         self.prompt_builder = prompt_builder
+        self.validator = validate_citations
 
-    async def generate_answer(
-        self,
-        query: str,
-        context_chunks: list[RetrievedContext],
-        conversation_history: list[dict] = None,  # type: ignore
-    ) -> GenerationResult:
-        """
-        Generates the grounded answer.
-
-        Args:
-            query: The user's question.
-            context_chunks: Ranked chunks retrieved from vector store.
-            conversation_history: Prior chat messages (role/content format).
-
-        Returns:
-            GenerationResult containing answer, citations, and status.
-        """
-        logger.info("Starting generation pipeline", chunks_provided=len(context_chunks))
-
-        # 1. Format context respecting token limits
+    async def generate_answer(self, query, context_chunks, conversation_history=None, user_tenant_id=None):
         formatted_context = self.context_formatter.build_context_string(context_chunks)
-
-        # 2. Build system prompt enforcing rules
         system_prompt = self.prompt_builder.build_system_prompt(formatted_context)
-
-        # 3. Assemble messages
-        messages = list(conversation_history) if conversation_history is not None else []
+        messages = []
         messages.append({"role": "user", "content": query})
-
-        # 4. Generate structured response
         try:
-            result = await self.llm.generate_structured(system_prompt=system_prompt, messages=messages)
-        except Exception as e:
-            # Re-raise LLM errors as our custom exception type
-            if isinstance(e, LLMError):
-                raise
-            raise LLMError(
-                message="Failed to generate answer",
-                model=getattr(self.llm, 'model_name', 'unknown'),
-                retryable=True,
-                details={"error": str(e)}
+            result = await self.llm.generate_structured(
+                system_prompt=system_prompt, messages=messages, request_id=getattr(self.llm, "request_id", None)
             )
-
+        except Exception as e:
+            from app.core.exceptions import LLMError
+            raise LLMError(message="Failed to generate answer", model=getattr(self.llm, "model_name", "unknown"), retryable=True, details={"error": str(e)})
+        # Validate citations
+        grounding = self.validator(result.citations, context_chunks, user_tenant_id, strict=True)
+        if not grounding.is_valid and grounding.abstention_reason:
+            result = GenerationResult(answer="", citations=[], insufficient_information=True)
         return result

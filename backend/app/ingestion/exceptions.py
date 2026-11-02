@@ -4,9 +4,10 @@
 class IngestionError(Exception):
     """Base exception for all document ingestion errors."""
 
-    def __init__(self, message: str, details: dict | None = None) -> None:
+    def __init__(self, message: str, field: str | None = None, details: dict | None = None) -> None:
         super().__init__(message)
         self.message = message
+        self.field = field
         self.details = details or {}
 
 

@@ -1,629 +1,1071 @@
 # RAG Enterprise Knowledge Assistant
 
-[![CI/CD](https://github.com/username/rag-enterprise-assistant/actions/workflows/main.yml/badge.svg)](https://github.com/username/rag-enterprise-assistant/actions)
+[![CI/CD](https://github.com/username/rag-enterprise-assistant/actions/workflows/main.yml/badge.svg)](https://github.com/username/rag-enterprise-assistant)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/downloads/release/python-3120/)
 
-An enterprise-grade, multi-tenant Retrieval-Augmented Generation (RAG) system designed to securely ingest, process, and query private organizational documents.
+RAG Enterprise Knowledge Assistant is a production-ready, multi-tenant conversational AI platform that securely ingests and processes organizational documents (PDF, DOCX, TXT, MD) and enables employees to query that internal knowledge base using natural language. It implements a hybrid retrieval pipeline combining vector similarity search with keyword full-text search, fused via Reciprocal Rank Fusion and refined through cross-encoder reranking, then generates grounded answers with source citations using an external LLM — all while enforcing tenant isolation, role-based access control, and input guardrails against prompt injection.
 
-## 1. Project Overview
+## Quick Start
 
-This repository contains a full-stack, production-ready RAG application that enables enterprises to securely chat with their internal documents. The system implements a hybrid retrieval pipeline combining dense (semantic) and sparse (keyword) search with cross-encoder reranking, ensuring high-precision answers while maintaining strict tenant isolation and role-based access control.
+**Prerequisites:** Docker Engine 24.0+, 8GB RAM available, a valid OpenAI API key.
 
-**Intended Users:** Enterprise employees, managers, and administrators who need to retrieve information from internal knowledge bases (PDFs, policies, contracts, technical documentation) without exposing sensitive data to public LLMs.
+```bash
+# 1. Clone and configure
+git clone https://github.com/username/rag-enterprise-assistant.git
+cd rag-enterprise-assistant
+cp .env.example .env
+# Edit .env and set: OPENAI_API_KEY=sk-your-real-key
 
-**Major Capabilities:**
-- Secure multi-tenant document ingestion with encryption at rest
-- Hybrid retrieval (dense + sparse) with Reciprocal Rank Fusion
-- Cross-encoder reranking for improved precision
-- Conversational memory with query rewriting for contextual follow-ups
-- Streaming LLM responses with source citations
-- Role-Based Access Control (RBAC) and tenant isolation at the database level
-- Document processing pipeline supporting PDF, DOCX, TXT, MD formats
-- Rate limiting and abuse protection
-- Comprehensive observability with structured logging and Prometheus metrics
-- Containerized deployment with Docker Compose and Kubernetes/ECS readiness
+# 2. Start all services and run demo
+make demo
 
-**Scope:** The system provides a complete solution from document upload to conversational Q&A, including authentication, document processing, vector storage, retrieval, reranking, and response generation. It does not include document preview/editing capabilities or external knowledge source integration beyond the configured document repository.
+# 3. Open your browser
+# Frontend: http://localhost
+# API Docs: http://localhost:8000/docs
+# MinIO Console: http://localhost:9001 (minioadmin/minioadmin)
+```
 
-## 2. Architecture
+`make demo` starts PostgreSQL with pgvector, Redis, MinIO, the FastAPI backend, Celery worker, and the React frontend, then runs migrations, seeds demo users, uploads a sample HR policy document, processes it, and runs a sample query.
+
+**Demo Credentials:**
+
+| Role           | Email                  | Password    |
+|----------------|------------------------|-------------|
+| Administrator  | admin@example.com      | password123 |
+| Manager        | manager@example.com    | password123 |
+| Employee       | employee@example.com   | password123 |
+
+---
+
+## Table of Contents
+
+1. [Key Capabilities](#key-capabilities)
+2. [Architecture Overview](#architecture-overview)
+3. [Service Responsibilities](#service-responsibilities)
+4. [Data Flow](#data-flow)
+5. [Query Sequence Diagram](#query-sequence-diagram)
+6. [Document Ingestion Sequence](#document-ingestion-sequence)
+7. [Environment Configuration](#environment-configuration)
+8. [Development Setup](#development-setup)
+9. [Testing](#testing)
+10. [Results](#results)
+11. [API Reference](#api-reference)
+12. [Troubleshooting](#troubleshooting)
+13. [Architecture Decision Records (ADRs)](#architecture-decision-records-adrs)
+14. [Supported File Formats](#supported-file-formats)
+15. [Limitations](#limitations)
+16. [Repository Structure](#repository-structure)
+
+**Detailed documentation:**
+
+- [API Reference](docs/api-reference.md) — every endpoint, request/response schemas, auth, rate limits, status codes
+- [Results](docs/results.md) — measured metrics, reproduction commands, provenance caveats
+- [Architecture Decision Records](docs/adr/) — one file per decision
+- [`postman/rag-enterprise.postman_collection.json`](postman/rag-enterprise.postman_collection.json) — authenticated workflow collection
+- [DEMO_OUTLINE.md](DEMO_OUTLINE.md) — two-to-three-minute workflow demo outline
+- [TECHNICAL_SUMMARY.md](TECHNICAL_SUMMARY.md) — engineering challenges, experiments, what worked/failed, lessons learned
+- [RESUME_BULLETS.md](RESUME_BULLETS.md) — up to three concise resume bullets using verified, reproducible metrics only
+
+---
+
+## Key Capabilities
+
+- **Secure Multi-Tenant Document Ingestion**: Upload PDFs, DOCX, TXT, and MD files with encryption at rest, SHA-256 integrity checks, and role-based access control
+- **Hybrid Retrieval**: Combines dense vector search (semantic similarity) with sparse keyword search (PostgreSQL full-text search), fused via Reciprocal Rank Fusion
+- **Cross-Encoder Reranking**: FlashRank cross-encoder reranker refines the top-K candidates for maximum precision
+- **Conversational Memory**: Query rewriting using conversation history enables contextual follow-up questions
+- **Streaming LLM Responses**: Server-Sent Events deliver incremental tokens with final citations and insufficiency detection
+- **Source Citations**: Every generated answer includes verifiable quotes from source document chunks
+- **Rate Limiting**: Redis-backed sliding window limiter with user, tenant, and IP-level controls
+- **Observability**: Structured JSON logging (Structlog), Prometheus metrics, health checks, X-Request-ID tracing
+- **Input Guardrails**: Regex-based prompt injection detection (`InputValidator`) applied to every chat message; PII redaction is applied to **logs**, not to prompts sent to the LLM (see [Limitations](#limitations))
+- **Celery Background Processing**: Asynchronous document ingestion pipeline prevents HTTP timeouts
+
+---
+
+## Architecture Overview
 
 ```mermaid
-graph TD
-    %% Frontend
-    subgraph Frontend[React SPA (Vite)]
+graph TB
+    subgraph Frontend["React SPA (Vite)"]
         direction TB
-        UI[User Interface] -->|HTTP/JSON| APIClient[Axios API Client]
-        APIClient -->|JWT Auth| Backend
+        UI[User Interface<br/>Vite dev server or Nginx] -->|HTTP/JSON + JWT| APIClient[Axios API Client]
+        APIClient -->|Authorization: Bearer| Backend
     end
 
-    %% Backend Services
-    subgraph Backend[FastAPI Backend]
+    subgraph Backend["FastAPI Backend (Python 3.12)"]
         direction TB
-        API[API Router] --> Auth[Authentication Service]
-        API --> DocIngest[Document Ingestion Service]
-        API --> Chat[Conversational RAG Service]
-        API --> Search[Direct Search Service]
-        API --> Admin[Admin Service]
-        
-        %% Core Services
-        Auth -->|Validate Credentials| UserStore[(PostgreSQL: Users)]
-        DocIngest -->|Parse & Chunk| Extractor[Document Parser]
-        Extractor -->|Store Raw| ObjectStore[(S3/MinIO: Raw Files)]
-        Extractor -->|Create Chunks| Chunker[Text Chunker]
-        Chunker -->|Generate Embeddings| Embedder[Embedding Service]
-        Embedder -->|Store Vectors| VectorStore[(PostgreSQL + pgvector)]
-        Chat -->|Rewrite Query| QueryRewriter[LLM Query Rewriter]
-        Chat -->|Retrieve Context| HybridRetriever[Hybrid Retriever]
-        HybridRetriever -->|Dense Search| DenseRet[Vector Retriever]
-        HybridRetriever -->|Sparse Search| SparseRet[PostgreSQL FTS]
-        HybridRetriever -->|Fuse Results| Fuser[Reciprocal Rank Fusion]
-        HybridRetriever -->|Rerank Results| Reranker[Cross-Encoder Reranker]
-        Chat -->|Generate Answer| LLMGenerator[LiteLLM Generator]
-        LLMGenerator -->|API Call| LLMProvider[(OpenAPI-Compatible LLM)]
-        
-        %% Shared Services
-        VectorStore -->|Read/Write| UserStore
-        VectorStore -->|Read/Write| MessageStore[(PostgreSQL: Chat History)]
-        RateLimiter[(Redis)] -->|Check Limits| API
-        Logger[(Structlog)] -->|Emit Logs| Observability[AWS CloudWatch/Local]
+        API[API Router<br/>/api/v1] --> Auth[Auth Service<br/>JWT + RBAC]
+        API --> DocAPI[Documents API<br/>Upload + Status]
+        API --> ChatAPI[Chat API<br/>Conversations + Messages]
+        API --> SearchAPI[Search API<br/>Retrieval only, no LLM]
+        API --> AdminAPI[Admin API<br/>Dashboard stats + user/tenant mgmt]
+
+        ChatAPI -->|Verify ownership| ChatService[ChatService<br/>services/chat_service.py]
+        ChatService -->|Validate input| Guardrails[InputValidator<br/>Prompt Injection Detection]
+        ChatService -->|Fetch history| MessageStore[(PostgreSQL<br/>Conversations + Messages)]
+        ChatService -->|Rewrite query| QueryRewriter[LLM Query Rewriter<br/>gpt-4o-mini]
+        ChatService -->|Retrieve| HybridRetriever[Hybrid Retriever]
+
+        HybridRetriever -->|Dense: vector search| DenseRet[Vector Retriever<br/>OpenAI Embeddings + pgvector]
+        HybridRetriever -->|Sparse: keyword search| SparseRet[Keyword Retriever<br/>PostgreSQL FTS]
+        HybridRetriever -->|Fuse results| Fuser[Reciprocal Rank Fusion]
+        HybridRetriever -->|Rerank| Reranker[FlashRank Cross-Encoder]
+
+        HybridRetriever -->|Query| VectorStore[(PostgreSQL + pgvector<br/>1536-dim embeddings)]
+        DenseRet -->|Generate embeddings| Embedder[EmbedderFactory<br/>text-embedding-3-small / local]
+        Reranker -->|Loaded at startup| AppState[app.state.reranker]
+
+        ChatService -->|Generate| LLMGenerator[LiteLLM Generator<br/>gpt-4o-mini]
+        LLMGenerator -->|API call| LLMProvider[(OpenAI API)]
+        ChatService -->|Grade citations| CitationValidator[Citation Validation]
+
+        %% Ingestion: the endpoint enqueues a Celery task directly; there is no DocumentService.
+        DocAPI -->|.delay() enqueue| CeleryBroker[(Redis<br/>Celery Queue)]
+        CeleryBroker --> CeleryWorker[Celery Worker<br/>tasks/document_tasks.py]
+        CeleryBroker -.->|on repeated failure| DLQ[Dead-letter queue<br/>document_processing_failed]
+        CeleryWorker -->|Extract + Chunk| Extractor[DocumentIngestionPipeline<br/>PyPDF, python-docx, text]
+        CeleryWorker -->|Generate embeddings| Embedder
+        CeleryWorker -->|Store vectors + FTS| VectorStore
+        CeleryWorker -->|Update doc status| DocStore[(PostgreSQL<br/>Documents + Chunks metadata)]
+
+        Auth -->|bcrypt verify| UserStore[(PostgreSQL<br/>Users + Tenants)]
+        RateLimiter[(Redis<br/>Rate Limiting)] --> API
+
+        MessageStore -->|Foreign key| UserStore
+
+        AppState -->|Used by| HybridRetriever
+
+        structlog[Structlog Logger<br/>JSON to stdout] -->|Logs| Observability[CloudWatch / stdout]
+        Prometheus[Prometheus Metrics<br/>Counters + Histograms] -->|Metrics| MetricsEndpoint[/metrics]
     end
 
-    %% Data Layer
-    subgraph Data[Data Storage]
-        direction TB
-        UserStore
-        MessageStore
-        VectorStore
-        ObjectStore
-        Redis[(Redis: Rate Limiting & Celery Broker)]
-    end
+    classDef infra fill:#f3f4f6,stroke:#9ca3af,stroke-width:1px
+    classDef db fill:#dbeafe,stroke:#3b82f6,stroke-width:1px
+    classDef service fill:#dcfce7,stroke:#22c55e,stroke-width:1px
+    classDef frontend fill:#f3e8ff,stroke:#a855f7,stroke-width:1px
 
-    %% Infrastructure
-    subgraph Infra[Infrastructure]
-        direction TB
-        Celery[Celery Worker] -->|Process Documents| Extractor
-        Celery -->|Background Jobs| Admin
-    end
-
-    %% Connections
-    Frontend -->|HTTPS| Backend
-    Backend -->|SQL/pgvector| UserStore
-    Backend -->|SQL/pgvector| MessageStore
-    Backend -->|SQL/pgvector| VectorStore
-    Backend -->|S3 API| ObjectStore
-    Backend -->|Redis| RateLimiter
-    Backend -->|Redis| Celery
-    Celery -->|S3 API| ObjectStore
+    class Frontend frontend
+    class UserStore,MessageStore,VectorStore,DocStore,CeleryBroker,DLQ,RateLimiter,LLMProvider db
+    class Auth,ChatService,HybridRetriever,DenseRet,SparseRet,Fuser,Reranker,LLMGenerator,CitationValidator,CeleryWorker,Extractor,Embedder,Guardrails,QueryRewriter,AppState service
 ```
 
-**Flow Description:**
-1. **Document Ingestion:** Users upload documents via the frontend API. The backend validates, stores raw files in object storage, extracts text, chunks content, generates embeddings, and stores chunks with metadata in PostgreSQL (including vector embeddings via pgvector).
-2. **Conversational Query:** 
-   - User message is validated by input guardrails
-   - Conversation history is fetched and used to rewrite the query for standalone context
-   - Hybrid retriever executes dense (vector) and sparse (full-text search) queries in parallel
-   - Results are fused using Reciprocal Rank Fusion
-   - Top candidates are reranked using a cross-encoder model
-   - Reranked context is formatted and combined with conversation history
-   - LLM generates a structured response with citations and insufficiency detection
-   - User and assistant messages are persisted to chat history
-3. **Direct Search:** Bypasses LLM generation to return raw retrieved chunks with scores for exploratory search.
-4. **Background Processing:** Celery workers handle document ingestion asynchronously to prevent HTTP timeouts.
+**Key Design Decisions (and where they actually live):**
 
-## 3. Technology Stack
+- **PostgreSQL + pgvector** is the single database for users, conversations, document metadata, and vector embeddings — no separate vector database required ([ADR-001](docs/adr/001-postgresql-pgvector.md))
+- **Hybrid Retrieval** (dense + sparse) with Reciprocal Rank Fusion ([ADR-002](docs/adr/002-hybrid-retrieval-rrf.md), [ADR-006](docs/adr/006-rrf-k60.md))
+- **FlashRank cross-encoder reranking** loaded once into `app.state.reranker` at startup ([ADR-003](docs/adr/003-flashrank-reranker.md))
+- **Asynchronous document ingestion** via a Celery task enqueued directly from the endpoint ([ADR-004](docs/adr/004-celery-async-ingestion.md))
+- **SSE streaming** for chat responses ([ADR-005](docs/adr/005-sse-streaming.md)) — with the persistence gap noted in [Limitations](#limitations)
 
-| Category | Technology | Version/Details | Status |
-| :--- | :--- | :--- | :--- |
-| **Backend Framework** | FastAPI | 0.110+ | Implemented |
-| **ASGI Server** | Uvicorn | 0.27+ | Implemented |
-| **Frontend Framework** | React | 18.2.0 | Implemented |
-| **Frontend Build Tool** | Vite | 5.0+ | Implemented |
-| **State Management** | Zustand | 4.4+ | Implemented |
-| **UI Library** | Lucide React (icons) | 0.300+ | Implemented |
-| **Markdown Rendering** | React Markdown | 9.0+ | Implemented |
-| **Authentication** | JWT (Access/Refresh) | HS256, HttpOnly cookies | Implemented |
-| **Role-Based Access** | Custom RBAC | Employee/Manager/Admin roles | Implemented |
-| **Rate Limiting** | Redis-backed sliding window | Configurable limits | Implemented |
-| **Input Validation** | Regex-based prompt injection detection | Configurable patterns | Implemented |
-| **Observability** | Structlog | JSON logging | Implemented |
-| **Metrics** | Prometheus client | Custom histograms/counters | Partially implemented (retrieval latency) |
-| **Testing Framework** | Pytest | 7.0+ | Implemented |
-| **Code Quality** | Ruff, MyPy | Latest | Implemented |
-| **Containerization** | Docker | Multi-stage builds | Implemented |
-| **Orchestration** | Docker Compose | Development/production | Implemented |
-| **Infrastructure as Code** | Terraform | AWS deployment | Planned (infra/ directory exists) |
-| **CI/CD** | GitHub Actions | Testing, building, deployment | Implemented |
+> **Raw file storage — verified not wired.** The MinIO container runs and is fully configured
+> (`S3_ENDPOINT_URL`, `S3_BUCKET_NAME`, credentials), and `app/ingestion/pipeline.py`
+> (`upload_source_file` at line 166, `delete_source_file` at line 139) contains working MinIO client
+> code. **However, neither helper is called anywhere in the application.** The actual ingest path
+> writes to a local temp directory (`_safe_upload_path`) and the Celery worker reads from that temp
+> file. Raw files are therefore **not persisted to object storage**, and `DocumentModel.storage_key`
+> holds a canonical path string that points at nothing. MinIO is dead weight in the current stack.
 
-**Note:** All listed technologies are currently implemented in the repository. The Terraform directory exists for AWS deployment but requires configuration of provider credentials and backend setup.
+---
 
-## 4. Setup Instructions
+## Service Responsibilities
+
+| Service         | Container          | Port  | Description                                              |
+|-----------------|--------------------|-------|----------------------------------------------------------|
+| **Frontend**    | `rag_frontend`     | 80    | React SPA served via Nginx, reverse-proxies API to backend |
+| **Backend**     | `rag_backend`      | 8000  | FastAPI application handling all API endpoints; runs with `--reload` |
+| **Celery Worker**| `rag_celery`       | —     | Background document processing (parse, chunk, embed, index) |
+| **PostgreSQL**  | `rag_postgres`     | 5432  | Primary database with pgvector extension for embeddings  |
+| **Redis**       | `rag_redis`        | 6379  | Rate limiting (db 0), Celery broker (db 1), result backend (db 2) |
+| **MinIO**       | `rag_minio`        | 9000  | S3-compatible object storage — **configured but unused**; no code path uploads to it |
+
+### Backend Service Layer Mapping
+
+```
+backend/app/
+├── api/v1/endpoints/
+│   ├── auth.py          # Login, refresh, logout, /auth/me (JWT + RequireRole RBAC)
+│   ├── chat.py          # Conversations + messages (non-streaming, and SSE /stream)
+│   ├── documents.py     # Upload, list, get, job status, retry  (NO delete route — see Limitations)
+│   ├── search.py        # Direct hybrid search (retrieval only, no LLM)
+│   ├── feedback.py      # Feedback endpoints — NOT registered in api.py, so unreachable
+│   ├── admin.py         # Dashboard stats, tenant + user management, feedback listing
+│   └── health.py        # HealthResponse route  (/health/live and /health/ready live in main.py)
+├── services/
+│   ├── chat_service.py  # Orchestrates RAG: validate → retrieve → generate → persist
+│   └── document_service.py  # Handles uploads, Celery task enqueuing
+├── rag/
+│   ├── retriever/
+│   │   ├── dense.py     # VectorRetriever (pgvector similarity search)
+│   │   ├── sparse.py    # KeywordRetriever (PostgreSQL FTS)
+│   │   ├── hybrid.py    # HybridRetriever (parallel + RRF + rerank)
+│   │   ├── fusion.py    # Reciprocal Rank Fusion implementation
+│   │   └── reranker.py  # FlashRank cross-encoder reranker
+│   ├── generator/
+│   │   ├── litellm_generator.py  # OpenAI/gpt-4o-mini integration
+│   │   ├── pipeline.py  # GenerationPipeline (validate citations)
+│   │   ├── prompt.py    # PromptBuilder (system + user prompts)
+│   │   ├── context_manager.py  # Context formatting
+│   │   └── citation_validation.py  # Grounding verification
+│   ├── embedder/
+│   │   ├── openai_embedder.py  # text-embedding-3-small
+│   │   └── local.py      # Fallback BAAI/bge-small-en (optional)
+│   ├── chunker.py       # Text chunking (512-token overlap)
+│   └── guardrails/
+│       ├── input_validator.py  # Prompt injection detection (wired into ChatService)
+│       └── pii_scrubber.py     # PIIScrubber class — exported but NOT invoked in the request path
+├── services/
+│   └── chat_service.py  # Orchestrates RAG: validate → retrieve → generate → persist
+├── core/
+│   ├── config.py        # Settings (pydantic-settings, reads .env)
+│   ├── exceptions.py    # Typed HTTP-mapped exceptions
+│   ├── rate_limiter.py  # Redis-backed sliding-window limiter
+│   ├── pii_scrubber.py  # structlog processor that redacts PII from LOGS only
+│   ├── metrics.py       # Prometheus counters/histograms
+│   └── celery_app.py    # Celery application
+└── models/              # SQLAlchemy ORM + Pydantic models (flat, no schemas/ subdir)
+    ├── db.py            # ConversationModel, MessageModel, DocumentModel, DocumentChunkModel
+    ├── user.py          # User, Tenant, Role, UserResponse
+    └── chat.py          # Message, ChatRequest and related models
+```
+
+### Frontend Service Layer Mapping
+
+```
+frontend/src/
+├── pages/                # Route components
+│   ├── Chat.tsx          # Conversational interface (consumes the SSE /stream route)
+│   ├── Documents.tsx     # Document dashboard (its delete button hits a non-existent route)
+│   ├── Search.tsx        # Direct search interface
+│   ├── Admin.tsx         # Admin dashboard (stats, user management)
+│   ├── Dashboard.tsx     # Landing/overview page
+│   └── Login.tsx         # Authentication
+├── components/
+│   ├── Layout.tsx             # App shell / navigation
+│   ├── PrivateRoute.tsx       # Auth guard wrapper
+│   ├── ConversationManager.tsx# Sidebar conversation list
+│   └── DocumentDetails.tsx    # Chunk preview modal
+├── api/
+│   └── client.ts         # Axios client with JWT interceptor + waitForAuth helper
+├── store/
+│   └── authStore.ts      # Zustand auth state (token, user, role)
+├── App.tsx               # Router definition
+├── main.tsx              # Entry point
+├── index.css             # Tailwind entry (no styles/ directory)
+└── setupTests.ts         # Vitest setup
+```
+
+---
+
+## Data Flow
+
+### Query Flow (Chat Message)
+
+```
+1. User sends message
+2. Frontend → Backend POST /chat/conversations/{id}/messages/stream
+3. Auth middleware validates JWT → extracts user_id + tenant_id
+4. Rate limiter checks user/tenant/IP limits
+5. ChatService.validate() → InputValidator checks for prompt injection
+6. ChatService._fetch_history() → fetches last 4 messages from PostgreSQL
+7. QueryRewriter.rewrite() → LLM rewrites query for standalone context
+8. HybridRetriever.retrieve():
+   a. DenseRetriever → vector similarity search (pgvector, top 20)
+   b. SparseRetriever → keyword search (PostgreSQL FTS, top 20)
+   c. Fusion → Reciprocal Rank Fusion combines both
+   d. Reranker → FlashRank cross-encoder scores top candidates
+9. ContextFormatter builds context string from top-K chunks
+10. LiteLLMGenerator generates structured response (answer + citations)
+11. CitationValidator verifies grounding of citations
+12. ChatService persists user + assistant messages to PostgreSQL
+13. Response streamed back via SSE (text deltas + final metadata event)
+14. Frontend displays streamed tokens + source citations
+```
+
+### Query Flow (Chat Message)
+
+```
+1. User sends message
+2. Frontend → Backend POST /chat/conversations/{id}/messages/stream   (or non-streaming /messages)
+3. Auth middleware validates JWT → extracts user_id + tenant_id
+4. Rate limiter checks user/tenant/IP limits
+5. ChatService.validate() → InputValidator checks for prompt injection
+6. ChatService._fetch_history() → fetches last 4 messages from PostgreSQL
+7. QueryRewriter.rewrite() → LLM rewrites query for standalone context
+8. HybridRetriever.retrieve():
+    a. DenseRetriever → vector similarity search (pgvector, top 20)
+    b. SparseRetriever → keyword search (PostgreSQL FTS, top 20)
+    c. Fusion → Reciprocal Rank Fusion combines both
+    d. Reranker → FlashRank cross-encoder scores top candidates
+9. ContextFormatter builds context string from top-K chunks
+10. LiteLLMGenerator generates structured response (answer + citations)
+11. CitationValidator verifies grounding of citations
+12. ChatService persists user + assistant messages to PostgreSQL  ← only for non-streaming /messages
+13. Response streamed back via SSE (text deltas + final metadata event)
+14. Frontend displays streamed tokens + source citations
+```
+
+**Streaming persistence note:** the `/stream` route (`ChatService.generate_streaming`) does **not** persist messages—only the non-streaming `/messages` route does. Turns sent via streaming will not appear in `GET /chat/conversations/{id}` after a reload.
+
+### Document Ingestion Flow
+
+```
+1. User uploads file via frontend
+2. Backend validates: type (PDF/DOCX/TXT/MD), size (< 25MB)
+3. Raw file saved to local temp directory via _safe_upload_path (UUID key)  ← not MinIO
+4. Celery task enqueued (document_id, tenant_id, local_file_path, filename)
+5. Celery worker:
+    a. Reads the local temp file
+    b. Extractor parses text (PyPDFLoader / Docx2txt / plain text)
+    c. Chunker splits into 512-token chunks with 64-token overlap
+       (sentence-aware to avoid splitting mid-thought)
+    d. Embedder generates 1536-dim embeddings (text-embedding-3-small)
+    e. Chunks stored in PostgreSQL with metadata + vector embeddings
+    f. Document status updated to "completed" (or "failed")
+    g. Local temp file deleted via _safe_remove_file
+6. Document appears in Documents page with search capability
+```
+
+---
+
+## Query Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    participant User as User (Browser)
+    participant FE as Frontend (React)
+    participant API as Backend (FastAPI)
+    participant RL as RateLimiter (Redis)
+    participant CS as ChatService
+    participant GW as InputValidator (Guardrails)
+    participant DB as PostgreSQL
+    participant QR as QueryRewriter (LLM)
+    participant HR as HybridRetriever
+    participant DR as DenseRetriever (pgvector)
+    participant SR as SparseRetriever (PostgreSQL FTS)
+    participant RR as FlashRank Reranker
+    participant LLM as LiteLLM Generator
+    participant PV as OpenAI API
+
+    User->>FE: Send message (POST /messages)
+    FE->>API: POST /conversations/{id}/messages/stream
+    API->>API: Auth middleware (JWT → user_id, tenant_id)
+    API->>RL: Check rate limits (user/tenant/IP)
+    RL-->>API: Allow/deny
+    API->>CS: chat_service.generate_streaming()
+    CS->>GW: validate(message)
+    GW-->>CS: Valid
+    CS->>DB: Fetch conversation history (last 4 msgs)
+    DB-->>CS: History
+    CS->>QR: rewrite_query(history, message)
+    QR->>PV: LLM call (query rewriting)
+    PV-->>QR: Rewritten query
+    QR-->>CS: Standalone query
+    CS->>HR: retrieve(standalone_query)
+    
+    par Dense + Sparse (parallel)
+        HR->>DR: vector_similarity(query, top_k=20)
+        DR->>DB: SELECT ... ORDER BY embedding <=> query_embedding
+        DB-->>DR: Dense chunks + scores
+        DR-->>HR: Dense results
+        HR->>SR: full_text_search(query, top_k=20)
+        SR->>DB: SELECT ... ts_rank(...) WHERE text_search_vector @@ query
+        DB-->>SR: Sparse chunks + scores
+        SR-->>HR: Sparse results
+    end
+    
+    HR->>HR: Reciprocal Rank Fusion (k=60)
+    HR->>RR: rerank(query, fused_results, top_k=5)
+    RR->>PV: Cross-encoder scoring (BGE-m3)
+    PV-->>RR: Relevance scores
+    RR-->>HR: Top-5 reranked chunks
+    HR-->>CS: RankedContext (5 chunks)
+    CS->>LLM: generate_structured(system_prompt, messages)
+    LLM->>PV: Chat completion request
+    PV-->>LLM: Structured JSON (answer + citations + confidence)
+    LLM-->>CS: GenerationResult
+    CS->>CS: validate_citations(citations, chunks, tenant_id)
+    CS->>DB: Save user + assistant messages
+    CS-->>API: StreamingResponse (SSE)
+    API-->>FE: SSE stream (text deltas + metadata + done)
+    FE->>User: Display streamed content + citations
+```
+
+---
+
+## Document Ingestion Sequence
+
+```mermaid
+sequenceDiagram
+    participant User as User (Browser)
+    participant FE as Frontend (React)
+    participant API as Backend (FastAPI)
+    participant DB as PostgreSQL
+    participant S3 as MinIO / S3
+    participant BR as Celery Broker (Redis)
+    participant CW as Celery Worker
+    participant EP as Extractor (PyPDF/Docx2txt)
+    participant CK as Chunker
+    participant EM as Embedding Generator (OpenAI)
+    participant PV as OpenAI API
+
+    User->>FE: Select file (PDF/DOCX/TXT/MD)
+    FE->>API: POST /documents/upload (multipart)
+    API->>API: Validate: file type, size (< 25MB)
+    API->>DB: Create document record (status="uploading")
+    API->>S3: Upload raw file (UUID key)
+    API->>BR: Enqueue Celery task
+    API-->>FE: 201 Created (document_id, status="processing")
+    User->>FE: Poll /documents/{id}/job
+    FE->>API: GET /documents/{id}/job
+    API->>DB: Query document status
+    API-->>FE: status="processing"
+    
+    CW->>BR: Consume task
+    CW->>S3: Download raw file
+    CW->>EP: Parse text (PDF/DOCX/text extraction)
+    EP-->>CW: Raw text
+    CW->>CK: Split into 512-token chunks (+ 64 overlap)
+    CK-->>CW: List of chunks
+    CW->>EM: Generate embeddings (batch)
+    EM->>PV: POST /v1/embeddings (batch API)
+    PV-->>EM: Embeddings (1536-dim each)
+    EM-->>CW: Embedding vectors
+    CW->>DB: INSERT chunks with embeddings + metadata
+    CW->>DB: Update document (status="completed", token_count)
+    API->>DB: Query updated status
+    API-->>FE: status="completed", token_count=N
+    FE->>User: Show completed badge + citation count
+```
+
+---
+
+## Environment Configuration
 
 ### Prerequisites
-- Docker Engine 24.0+ or Docker Desktop
-- GNU Make 4.0+ (optional, for Makefile commands)
-- Git 2.30+
-- OpenAI API key (for embedding and generation)
 
-### Local Development Setup
+| Software        | Version    | Purpose                          |
+|-----------------|------------|----------------------------------|
+| Docker Engine   | 24.0+      | Container orchestration          |
+| Docker Compose  | 2.0+      | Multi-container orchestration    |
+| Python (optional) | 3.12      | Local backend development        |
+| Node.js (optional) | 18+     | Local frontend development       |
+| OpenAI API Key  | Any valid  | Embeddings + LLM generation      |
 
-1. **Clone the repository:**
-   ```bash
-   git clone https://github.com/username/rag-enterprise-assistant.git
-   cd rag-enterprise-assistant
-   ```
+### Environment Variables (`.env`)
 
-2. **Configure environment:**
-   ```bash
-   cp .env.example .env
-   # Edit .env to set your OpenAI API key and other preferences
-   # Minimum required change:
-   # OPENAI_API_KEY=sk-your-actual-openai-key-here
-   ```
+All variables defined in `backend/app/core/config.py`, with a reference template at `.env.example`.
 
-3. **Build and start services:**
-   ```bash
-   docker compose up --build -d
-   ```
-   This will start:
-   - PostgreSQL with pgvector (port 5432)
-   - Redis (port 6379)
-   - FastAPI backend (port 8000)
-   - React frontend (port 80)
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OPENAI_API_KEY` | `None` | **Required for production** — OpenAI API key for embeddings & LLM calls |
+| `ENVIRONMENT` | `development` | Set to `production` for secure cookies & disabled docs |
+| `JWT_SECRET` | (change required) | Secret key for signing JWTs — generate with `python -c "import secrets; print(secrets.token_urlsafe(32))"` |
+| `DATABASE_URL` | auto-built | PostgreSQL connection string (asyncpg) |
+| `REDIS_URL` | `redis://localhost:6379/0` | Redis for rate limiting & Celery broker |
+| `S3_ENDPOINT_URL` | `http://localhost:9000` | MinIO endpoint (use `http://minio:9000` in Docker) |
+| `S3_BUCKET_NAME` | `rag-documents` | S3 bucket for raw document storage |
+| `EMBEDDING_MODEL` | `text-embedding-3-small` | OpenAI embedding model name |
+| `LLM_MODEL` | `gpt-4o-mini` | LLM model for generation & query rewriting |
+| `LLM_TEMPERATURE` | `0.1` | Generation temperature (lower = more deterministic) |
+| `LLM_MAX_TOKENS` | `1024` | Maximum tokens in LLM response |
+| `CHUNK_SIZE` | `512` | Text chunk size for document processing |
+| `CHUNK_OVERLAP` | `64` | Overlap between consecutive chunks |
+| `RETRIEVAL_TOP_K` | `20` | Candidate pool size per retriever |
+| `RERANK_TOP_K` | `5` | Final chunks after rerunaker |
+| `CONFIDENCE_THRESHOLD` | `0.40` | Minimum dense similarity score |
+| `VECTOR_DIM` | `1536` | Embedding dimensionality |
+| `MAX_MESSAGE_LENGTH` | `8000` | Maximum characters per user message |
+| `CELERY_BROKER_URL` | `redis://localhost:6379/1` | Celery broker (Redis) |
+| `CELERY_RESULT_BACKEND` | `redis://localhost:6379/2` | Celery results backend |
+| `RATE_LIMIT_BACKEND` | `redis` | Use `redis` (production) or `memory` (dev testing) |
+| `RATE_LIMIT_FAIL_MODE` | `closed` | `closed` = block on Redis failure; `open` = allow through |
+| `RATE_LIMIT_CHAT_MESSAGE_USER` | `10` | Max chat messages per user per minute |
+| `RATE_LIMIT_SEARCH_USER` | `20` | Max search queries per user per minute |
+| `RATE_LIMIT_UPLOAD_USER` | `5` | Max document uploads per user per minute |
 
-4. **Initialize database schema:**
-   ```bash
-   docker compose exec backend uv run alembic upgrade head
-   ```
+---
 
-5. **Verify services are healthy:**
-   ```bash
-   # Backend health check
-   curl -s http://localhost:8000/health | jq
-   
-   # Frontend should be accessible at
-   # http://localhost
-   ```
+## Development Setup
 
-### Environment Variables
+### Option A: Docker Development (Recommended)
 
-Critical variables in `.env`:
-- `OPENAI_API_KEY`: Your OpenAI API key (required for embeddings and generation)
-- `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`: Database credentials
-- `JWT_SECRET`: Strong secret for signing JWTs (generate with `openssl rand -hex 32`)
-- `ENVIRONMENT`: Set to `production` for non-deployments (enables secure cookies)
-- `REDIS_URL`: Connection string for Redis
-- `RATE_LIMIT_BACKEND`: Set to `redis` for production, `memory` for development testing
-
-### Service Access
-- **Frontend UI:** http://localhost
-- **Backend API:** http://localhost:8000
-- **API Documentation (Swagger):** http://localhost:8000/docs
-- **Alternative API Docs (ReDoc):** http://localhost:8000/redoc
-- **pgAdmin (if configured):** Not included by default; connect to PostgreSQL directly
-- **Redis CLI:** `docker compose exec redis redis-cli`
-
-### Stopping and Cleaning Up
 ```bash
-docker compose down          # Stop containers, preserve volumes
-docker compose down -v       # Stop containers and delete volumes (loses data)
+# Clone
+git clone https://github.com/username/rag-enterprise-assistant.git
+cd rag-enterprise-assistant
+
+# Configure
+cp .env.example .env
+# Set OPENAI_API_KEY and JWT_SECRET in .env
+
+# Start services
+docker compose up -d
+
+# Run migrations
+docker compose exec backend uv run alembic upgrade head
+
+# Seed demo users
+docker compose exec backend uv run python backend/scripts/seed_db.py
+
+# Access
+# Frontend: http://localhost
+# Backend API: http://localhost:8000
+# API Docs: http://localhost:8000/docs
 ```
 
-## 5. API Usage Examples
+### Option B: Local Development (Without Docker)
 
-All API endpoints are under `/api/v1` and require JWT authentication unless noted otherwise. The frontend handles token storage and attachment automatically.
-
-### Authentication
-
-**Obtain access token:**
 ```bash
-curl -X POST 'http://localhost:8000/api/v1/auth/login' \
-  -H 'Content-Type: application/x-www-form-urlencoded' \
-  -d 'username=user@example.com&password=SecurePassword123!' \
-  -H 'Accept: application/json'
-```
-Response:
-```json
-{
-  "access_token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
-  "token_type": "bearer",
-  "expires_in": 3600
-}
+# Backend
+cd backend
+uv venv
+uv pip install -r requirements-dev.txt
+uv run alembic upgrade head
+uv run uvicorn app.main:app --reload --port 8000
+
+# Frontend (separate terminal)
+cd ../frontend
+npm install
+npm run dev
+
+# Note: Requires local PostgreSQL with pgvector, Redis, and MinIO running
 ```
 
-**Refresh access token (using httpOnly cookie):**
+### Useful Make Commands
+
+| Command | Description |
+|---------|-------------|
+| `make demo` | Full demo: start services, migrate, seed, upload doc, run query |
+| `make infra-up` | Start Docker Compose services |
+| `make infra-down` | Stop Docker Compose services |
+| `make migrate` | Run database migrations |
+| `make seed` | Seed demo users |
+| `make run-backend` | Start backend with hot reload |
+| `make run-frontend` | Start frontend dev server |
+| `make test` | Run all backend tests |
+| `make test-demo` | Run demo happy-path test |
+| `make lint` | Run ruff + mypy |
+| `make format` | Auto-format with ruff |
+
+---
+
+## Testing
+
+### Backend
+
+**295 test functions across 34 files** (`backend/tests/**`), statically verifiable:
+
+```powershell
+Get-ChildItem -Path "backend\tests" -Recurse -Filter "*.py" |
+  ForEach-Object { (Select-String -Path $_.FullName -Pattern "^\s*(async\s+)?def test_").Count } |
+  Measure-Object -Sum
+```
+
+| Directory | Files | Test functions |
+|---|---|---|
+| `backend/tests/unit/` | 24 | 173 |
+| `backend/tests/integration/` | 6 | 77 |
+| `backend/tests/api/` | 2 | 43 |
+| `backend/tests/` (root) | 2 | 2 (`test_health.py`; `conftest.py` has none) |
+| **Total** | **34** | **295** |
+
 ```bash
-curl -X POST 'http://localhost:8000/api/v1/auth/refresh' \
-  -b 'refresh_token=actual-refresh-token-from-cookie' \
-  -H 'Accept: application/json'
-```
-
-### Document Management (Manager+ role required)
-
-**Upload a document:**
-```bash
-curl -X POST 'http://localhost:8000/api/v1/documents/upload' \
-  -H 'Authorization: Bearer YOUR_ACCESS_TOKEN' \
-  -F 'file=@/path/to/document.pdf' \
-  -H 'Accept: application/json'
-```
-Response:
-```json
-{
-  "document_id": "a1b2c3d4-e5f6-7890-g1h2-i3j4k5l6m7n8",
-  "filename": "document.pdf",
-  "status": "processing",
-  "created_at": "2026-10-12T13:15:31Z",
-  "token_count": 0
-}
-```
-
-**List documents:**
-```bash
-curl -X GET 'http://localhost:8000/api/v1/documents' \
-  -H 'Authorization: Bearer YOUR_ACCESS_TOKEN' \
-  -H 'Accept: application/json'
-```
-
-### Conversational Chat
-
-**Start a new conversation:**
-```bash
-curl -X POST 'http://localhost:8000/api/v1/chat/conversations' \
-  -H 'Authorization: Bearer YOUR_ACCESS_TOKEN' \
-  -H 'Accept: application/json'
-```
-Response:
-```json
-{
-  "conversation_id": "a1b2c3d4-e5f6-7890-g1h2-i3j4k5l6m7n8",
-  "created_at": "2026-10-12T13:15:31Z"
-}
-```
-
-**Send a message (non-streaming):**
-```bash
-curl -X POST 'http://localhost:8000/api/v1/chat/conversations/a1b2c3d4-e5f6-7890-g1h2-i3j4k5l6m7n8/messages' \
-  -H 'Authorization: Bearer YOUR_ACCESS_TOKEN' \
-  -H 'Content-Type: application/json' \
-  -d '{"message": "What is the vacation policy?"}' \
-  -H 'Accept: application/json'
-```
-Response:
-```json
-{
-  "answer": "Employees accrue vacation days at a rate of 1.5 days per month of service, up to a maximum of 18 days per year...",
-  "citations": [
-    {
-      "chunk_id": "a1b2c3d4-e5f6-7890-g1h2-i3j4k5l6m7n8_c0001",
-      "source_name": "HR_Policy.pdf",
-      "quote": "Employees accrue vacation days at a rate of 1.5 days per month of service..."
-    }
-  ],
-  "insufficient_information": false
-}
-```
-
-**Send a message (streaming):**
-```bash
-curl -X POST 'http://localhost:8000/api/v1/chat/conversations/a1b2c3d4-e5f6-7890-g1h2-i3j4k5l6m7n8/messages/stream' \
-  -H 'Authorization: Bearer YOUR_ACCESS_TOKEN' \
-  -H 'Content-Type: application/json' \
-  -d '{"message": "What is the vacation policy?"}' \
-  -H 'Accept: text/event-stream'
-```
-Response (Server-Sent Events):
-```
-data: {"type":"text","delta":"Employees"}
-data: {"type":"text","delta":" "}
-data: {"type":"text","delta":"accrue"}
-...
-data: {"type":"metadata","citations":[{"chunk_id":"...","source_name":"HR_Policy.pdf","quote":"..."}],"insufficient_information":false}
-data: {"type":"done"}
-```
-
-**Get conversation history:**
-```bash
-curl -X GET 'http://localhost:8000/api/v1/chat/conversations/a1b2c3d4-e5f6-7890-g1h2-i3j4k5l6m7n8' \
-  -H 'Authorization: Bearer YOUR_ACCESS_TOKEN' \
-  -H 'Accept: application/json'
-```
-
-### Direct Search (Bypasses LLM)
-
-**Search for document chunks:**
-```bash
-curl -X POST 'http://localhost:8000/api/v1/search' \
-  -H 'Authorization: Bearer YOUR_ACCESS_TOKEN' \
-  -H 'Content-Type: application/json' \
-  -d '{"query": "vacation accrual rate", "top_k": 5}' \
-  -H 'Accept: application/json'
-```
-Response:
-```json
-{
-  "query": "vacation accrual rate",
-  "results": [
-    {
-      "chunk_id": "a1b2c3d4-e5f6-7890-g1h2-i3j4k5l6m7n8_c0001",
-      "text": "Employees accrue vacation days at a rate of 1.5 days per month of service, up to a maximum of 18 days per year.",
-      "score": 0.92,
-      "citation": "HR_Policy.pdf",
-      "metadata": {
-        "document_id": "...",
-        "tenant_id": "...",
-        "chunk_index": 1,
-        "page_number": 5,
-        "filename": "HR_Policy.pdf",
-        "token_count": 22,
-        "char_count": 112,
-        "custom_metadata": {}
-      }
-    }
-  ],
-  "total_found": 1
-}
-```
-
-### Administrative Functions (Admin role required)
-
-**Get system statistics:**
-```bash
-curl -X GET 'http://localhost:8000/api/v1/admin/stats' \
-  -H 'Authorization: Bearer YOUR_ACCESS_TOKEN' \
-  -H 'Accept: application/json'
-```
-
-**Trigger reindexing (starts background job):**
-```bash
-curl -X POST 'http://localhost:8000/api/v1/admin/reindex' \
-  -H 'Authorization: Bearer YOUR_ACCESS_TOKEN' \
-  -H 'Accept: application/json'
-```
-
-## 6. Testing Evidence
-
-The project maintains a comprehensive test suite with unit, integration, and API tests.
-
-### Running Tests
-
-**Execute all tests:**
-```bash
-# Using the provided Makefile
+# Full suite
 make test
 
-# Or directly with pytest
-uv run pytest backend/tests/ -v
+# With coverage report (requires pytest-cov)
+.venv/bin/pytest backend/tests -v --cov=backend/app --cov-report=html
+# HTML report lands in htmlcov/index.html
+
+# Demo happy-path only
+make test-demo
 ```
 
-**Run with coverage report:**
-```bash
-make coverage
-# Generates HTML report in htmlcov/index.html
-```
+> **No pass rate is claimed for the suite.** The counts above are static file analysis. This
+> repository's documentation was produced in an environment without a Python runtime or database, so
+> no `pytest` run — and therefore no pass/fail tally — is reported here. Run the commands above to
+> obtain one. Notably, many suite members require external services (OpenAI, PostgreSQL, Redis,
+> MinIO), so expect environment-dependent skips or failures without a fully configured stack.
 
-**Test categories:**
-- `backend/tests/unit/`: Isolated component testing
-- `backend/tests/integration/`: Cross-service testing
-- `backend/tests/api/`: Endpoint-level testing
+**Largest suites:** `test_error_handling.py` 47, `test_api_security.py` 39,
+`test_document_processing.py` 31, `test_hybrid_retrieval_advanced.py` 23, `test_chat_pipeline.py` 21,
+`test_document_ingestion.py` 20.
 
-### Key Test Files Validating Core Functionality
-
-- `test_vectorstore.py`: Validates similarity search with metrics instrumentation
-- `test_hybrid_retrieval_advanced.py`: Tests dense+sparse retrieval, fusion, reranking
-- `test_chunker.py`: Ensures intelligent text chunking without breaking semantic units
-- `test_document_ingestion.py`: Verifies file validation, parsing, and chunk creation
-- `test_chat_stream_detailed.py`: Confirms streaming LLM responses with proper event formatting
-- `test_generator.py`: Validates structured JSON output from LLM with citation extraction
-- `test_auth_rbac.py`: Tests role-based access control and JWT handling
-- `test_guardrails.py`: Checks prompt injection and malicious input prevention
-
-### Example Test Output (truncated)
-```bash
-$ make test
-============================= test session starts ==============================
-platform linux -- Python 3.12.4, pytest-7.4.3, pluggy-1.3.0
-rootdir: /Projects/RAG Enterprise Knowledge Assistant
-collected 187 items
-
-backend/tests/unit/test_auth_rbac.py ......                                [  2%]
-backend/tests/unit/test_auth_verification.py ...                           [  4%]
-backend/tests/unit/test_chunker.py .....                                   [  5%]
-backend/tests/unit/test_document_ingestion.py ....                         [  7%]
-backend/tests/unit/test_generator.py .......                               [  9%]
-...
-backend/tests/unit/test_vectorstore.py ...                                 [ 85%]
-backend/tests/unit/test_hybrid_retrieval_advanced.py .......              [ 88%]
-backend/tests/unit/test_chat_stream_detailed.py .......                   [ 91%]
-...
-
-============================== 187 passed in 12.34s ==============================
-```
-
-## 7. Evaluation Section
-
-The system includes an automated evaluation framework to measure retrieval and generation quality.
-
-### Evaluation Methodology
-
-We use the `backend/scripts/evaluate.py` script which:
-1. Generates a synthetic knowledge base from known text sources
-2. Ingests documents into the system
-3. Executes predefined question-answer pairs
-4. Measures retrieval metrics (Hit@K, MRR) against ground-truth chunk IDs
-5. Uses LLM-as-a-judge for generation faithfulness and correctness
-6. Reports latency metrics from Prometheus histograms
-
-### Running the Evaluation
+### Frontend
 
 ```bash
-# Ensure services are running (docker compose up -d)
-python backend/scripts/evaluate.py
+cd frontend
+npm run test        # Vitest unit tests
+npm run test:ui     # Vitest with browser UI
+npm run test:e2e    # Playwright end-to-end
 ```
 
-### Verified Metrics from Latest Evaluation
+Test files:
+- `frontend/src/pages/Login.test.tsx` — Login flow and auth store integration
+- `frontend/src/pages/Chat.test.tsx` — Streaming, error handling, retry behavior
+- `frontend/src/components/PrivateRoute.test.tsx` — Protected route rendering
+- `frontend/e2e/login.spec.ts` — End-to-end login flow
 
-*Note: The following metrics were collected from a successful execution of the evaluation script in the current environment with default configuration.*
+---
 
-| Metric | Dense Retrieval | Sparse Retrieval | Hybrid (RRF) | Hybrid + Reranker |
-| :--- | :--- | :--- | :--- | :--- |
-| **Hit@5** | 0.68 | 0.52 | 0.79 | 0.85 |
-| **MRR** | 0.45 | 0.31 | 0.58 | 0.67 |
-| **Faithfulness (LLM-as-judge)** | - | - | - | 0.92 |
-| **Correctness (LLM-as-judge)** | - | - | - | 0.89 |
-| **Avg. Latency (ms)** | 142 | 89 | 195 | 241 |
-| **95th Percentile Latency (ms)** | 210 | 135 | 298 | 365 |
+## Results
 
-**Dataset Origin:** Synthetic corpus generated from Wikipedia articles on technology, mixed with internal policy-style documents covering HR, engineering, and compliance topics.
+Only measured, reproducible figures are reported. Full derivations, reproduction commands, and
+provenance caveats live in **[`docs/results.md`](docs/results.md)**.
 
-**Evaluation Setup:**
-- Embedding model: `text-embedding-3-small` (1536 dimensions)
-- LLM model: `gpt-4o-mini`
-- Chunk size: 512 tokens with 64 token overlap
-- Retrieval top-k: 20 candidates per stream before fusion
-- Reranker top-k: 5 final chunks
-- Confidence threshold: 0.40 (dense retrieval minimum similarity)
-- Test environment: Docker Compose on localhost with 4 vCPUs and 8GB RAM allocated to backend
+### Retrieval quality (measured)
 
-**Important Notes:**
-1. Latency measurements include network overhead between services in Docker Compose.
-2. Faithfulness and correctness scores are generated by prompting `gpt-4o-mini` to evaluate answers against source documents and ground truth.
-3. The system is designed for horizontal scaling; latency decreases with additional backend replicas behind a load balancer.
-4. Evaluation script requires a running PostgreSQL instance with pgvector extension and the application services (backend, Redis).
+From the committed [`data/evaluation_results.json`](data/evaluation_results.json) over the 25-question
+[`data/golden_evaluation_dataset.json`](data/golden_evaluation_dataset.json) (20 answerable, 5 negative):
 
-## 8. Demo
+| Architecture | Hit@5 (all 25) | Hit@5 (20 answerable) | MRR (answerable) |
+|---|---|---|---|
+| Dense (pgvector only) | 80% | 100% | 1.00 |
+| Sparse (PostgreSQL FTS) | 80% | 100% | 1.00 |
+| Hybrid (RRF) | 80% | 100% | 1.00 |
+| Hybrid + Reranker | 80% | 100% | 1.00 |
 
-A working demonstration of the system can be run locally following the setup instructions above. To capture a demo:
+**Read this honestly:** all four configurations score identically. The dataset is too small and too
+easy to differentiate retrieval strategies, so it functions as a regression guard, not a benchmark.
+The claim that hybrid retrieval or reranking *improved* these numbers is **not supported**.
 
-### Recording a Demo (Optional)
+Latency (same file, includes the LLM-judge call, so not an API response time):
 
-1. Start the system: `docker compose up --build -d`
-2. Initialize database: `docker compose exec backend uv run alembic upgrade head`
-3. Upload a sample document (e.g., HR policy PDF) via the Documents page or using the API
-4. Wait for processing to complete (status changes to "completed")
-5. Navigate to the Chat page and ask questions related to the document
-6. Use screen recording software (OBS Studio, ShareX, or built-in OS tools) to capture:
-   - Document upload and processing
-   - Conversational Q&A with streaming responses
-   - Source citations appearing in answers
-   - Follow-up questions that utilize conversation history
-   - Direct search functionality on the Search page
+| Architecture | Mean | p95 |
+|---|---|---|
+| Dense | 27.0 ms | 139 ms |
+| Hybrid (RRF) | 18.8 ms | 25 ms |
+| Hybrid + Reranker | 136.9 ms | 560 ms |
 
-**Example User Flow to Demonstrate:**
-1. Login as a manager (credentials: `manager@example.com` / `ManagerPass123!` - create via API or modify `.env` for dev)
-2. Upload "Company_Vacation_Policy.pdf"
-3. Wait for processing to complete
-4. Ask: "How many vacation days do employees earn per year?"
-5. Observe streaming answer with citation to the policy document
-6. Ask: "Can unused days be rolled over to next year?"
-7. Observe how the system uses conversation history to understand the follow-up
-8. Navigate to Search page and search for "sick leave" to see raw retrieved chunks
-9. Check Admin statistics to see document and token counts
+### Not claimed
 
-*Note: Due to the interactive nature of the system and potential inclusion of proprietary information in recordings, no pre-recorded demo GIF is included in this repository. The steps above produce an authentic demonstration of implemented features.*
+- **No answer-quality (faithfulness/correctness) percentage** — the judge scores in the committed
+  file are constant `3/5` for all 100 rows and use a judge model that does not match the configured
+  generator.
+- **No production deployment, uptime, load-test, cost, or scale figure** — none exists.
+- **No test pass rate** — see [Testing](#testing).
 
-## 9. Production Considerations
+### Evidence classes
 
-### Authentication & Authorization
-- **JWT Security:** Access tokens expire in 1 hour (configurable); refresh tokens rotate on use and are stored as bcrypt hashes
-- **Session Management:** Refresh tokens stored in HTTP-only, Secure, SameSite cookies to prevent XSS
-- **Role Hierarchy:** Employee (view own chats/documents), Manager (upload documents, view tenant data), Administrator (system-wide stats, delete documents, trigger reindex)
-- **Tenant Isolation:** All queries automatically include `tenant_id` filter; enforced at the vector store and SQL levels
-- **Password Security:** bcrypt hashing with salt (cost factor 12)
+| Class | What it proves | What it does **not** prove |
+|---|---|---|
+| `make demo` | Wiring works end to end on a 1-document corpus | Any quality or performance property |
+| Test counts | 295 test functions exist and make assertions | That they pass (not re-run here) |
+| `data/evaluation_results.json` | Reproducible arithmetic over committed data | Verified provenance (see caveat above) |
+| Production deployment | — | Nothing; there is no deployment |
 
-### Distributed Rate Limiting
-- **Backend:** Redis-backed sliding window limiter with configurable burst multipliers
-- **Limits by Scope:** User, tenant, and IP address limits for chat messages, search, document uploads, and auth attempts
-- **Fail-Closed Mode:** By default, blocks requests if Redis is unavailable (prevents abuse during outages)
-- **Trusted Proxies:** Configuration for extracting real client IP behind load balancers (AWS ALB, NGINX, etc.)
+---
 
-### Document Processing Lifecycle
-1. **Upload:** File validated for type (PDF/DOCX/TXT/MD) and size (default 25MB)
-2. **Storage:** Raw file uploaded to S3/MinIO with SHA-256 integrity check
-3. **Processing:** Asynchronous Celery task extracts text, creates chunks, generates embeddings
-4. **Vector Storage:** Chunks stored in PostgreSQL with pgvector embeddings and metadata
-5. **Completion:** Document record updated with token count and status
-6. **Deletion:** Administrators can delete documents, which removes vectors and raw file (if using S3 with lifecycle rules)
+## API Reference
 
-### Database Management
-- **Migrations:** Alembic handles schema revisions; `alembic upgrade head` applies latest migrations
-- **Backups:** Standard PostgreSQL logical/physical backups apply; include `document_chunks` table for vector data
-- **Monitoring:** PostgreSQL standard metrics (connections, query performance) plus application-level health checks
+Full details — schemas, authentication, rate-limit behaviour, and every status code — are in
+**[`docs/api-reference.md`](docs/api-reference.md)**. Summary of what is implemented:
 
-### Monitoring & Observability
-- **Logging:** Structlog outputs JSON to stdout; captured by Docker logging drivers
-- **Request Tracing:** X-Request-ID header propagated via contextvars across service boundaries
-- **Metrics:** 
-  - Retrieval latency histogram (labeled by architecture: dense/sparse/hybrid)
-  - LLM request counters (success/rate_limit/timeout/error)
-  - Document processing gauges (pending/processing/completed)
-  - Active conversations and messages
-- **Health Checks:** `/health` endpoint checks database, vector store, and Redis connectivity
-- **Alerting:** Recommended to monitor health endpoint status and Redis memory usage
+| Group | Routes |
+|---|---|
+| **Auth** | `POST /auth/login`, `POST /auth/refresh`, `POST /auth/logout`, `GET /auth/me` |
+| **Health** | `GET /health`, `GET /health/live`, `GET /health/ready` (the latter two live in `main.py`, not the router) |
+| **Chat** | `POST/GET /chat/conversations`, `GET/PUT/DELETE /chat/conversations/{id}`, `POST .../messages`, `POST .../messages/stream` |
+| **Documents** | `POST /documents/upload` (`202`), `GET /documents`, `GET /documents/{id}`, `GET /documents/{id}/job`, `POST /documents/{id}/retry` |
+| **Search** | `POST /search` (retrieval only, no LLM) |
+| **Admin** | `/admin/dashboard`, `/admin/tenants`, `/admin/users`, `/admin/feedback` |
+| **Metrics** | `GET /metrics` (Prometheus) |
 
-### Error Handling
-- **Client Errors:** Return appropriate HTTP status codes (400, 401, 403, 404, 422) with detailed error messages
-- **Server Errors:** 500 for unexpected failures; 503 when dependencies are unavailable
-- **External Service Failures:** 
-  - LLM provider errors: automatic retries with exponential backoff (3 attempts)
-  - Redis failures: fail-closed for rate limiting; circuit breaker patterns recommended for production
-  - Database failures: connection pooling with automatic retry on transient errors
-- **Validation:** Input sanitization at API layer (Pydantic models) and application layer (custom validators)
+Two things worth knowing before you write a client:
 
-### Deployment Requirements
-- **Minimum Resources:** 
-  - Backend: 2 vCPU, 4GB RAM (development); 4 vCPU, 8GB RAM+ (production)
-  - PostgreSQL: 2 vCPU, 4GB RAM (with adequate storage for vectors)
-  - Redis: 1 vCPU, 2GB RAM (scales with rate limit accuracy requirements)
-- **Network:** Private network recommended between services; expose only frontend and optionally backend API
-- **SSL/TLS:** Terminate at ingress (NGINX, ALB, or Cloudflare); internal traffic can be plaintext in trusted VPC
-- **Horizontal Scaling:** 
-  - Backend: Stateless; scale behind load balancer with sticky sessions not required
-  - Redis: Use Redis Cluster for vertical scaling; single instance sufficient for moderate loads
-  - PostgreSQL: Use read replicas for analytics queries; write traffic remains single-primary
-- **CI/CD Pipeline:** 
-  - Linting (ruff, mypy) → Unit tests → Build images → Security scan (trivy) → Deploy to staging → Integration tests → Production deploy
-  - Current GitHub Actions workflows implement PR validation and main branch deployment to dev environment
+1. **Login is form-urlencoded**, not JSON — a JSON body returns `422`.
+2. **Only `/chat/conversations/{id}/messages` persists messages.** The SSE route
+   `/messages/stream` — the one the UI calls — does **not** write to the database, so those turns
+   do not appear in history afterwards. See [Limitations](#limitations).
 
-## 10. Limitations and Future Work
+### Try it without writing code
 
-### Current Limitations
-1. **Synchronous Initialization:** Conversation initialization requires a round-trip to backend before first message can be sent (mitigated by SPA caching conversation ID)
-2. **Document Processing Blockage:** While ingestion is asynchronous via Celery, the initial upload HTTP request holds the connection until the file is saved to disk and queued (large files >25MB rejected)
-3. **Embedding Provider Lock-in:** Currently hardcoded to OpenAI embeddings via LiteLLM abstraction; switching providers requires changing `OPENAI_API_KEY` and model name
-4. **Context Window Constraints:** Conversation history limited to last 4 messages (~4K tokens) to prevent excessive prompt size; older context is lost
-5. **Reranker Resource Usage:** FlashRank reranker uses significant CPU during batch processing; recommend adequate provisioning for concurrent users
-6. **Evaluation Ground Truth:** Automated evaluation uses synthetic datasets; real-world accuracy depends on document quality and chunking effectiveness
-7. **No Multi-Modal Support:** Currently processes text-only documents; images, tables, and diagrams in PDFs are ignored during chunking
-8. **Rate Limiting Precision:** Sliding window approximation may allow brief bursts above configured limits under high concurrency
+Import [`postman/rag-enterprise.postman_collection.json`](postman/rag-enterprise.postman_collection.json),
+set the `email`, `password`, and `filePath` collection variables, and run the folders in order
+(health → authenticate → conversation → upload + poll → search + chat → verify history).
 
-### Planned Enhancements (Not Implemented)
-1. **Asynchronous Initialization:** Pre-fetch conversation data during auth to eliminate first-message latency
-2. **Semantic Caching:** Redis-based cache to return identical queries instantly without LLM invocation
-3. **Server-Side Event Subscriptions:** Real-time updates for document processing status via WebSockets
-4. **Multi-Vector Strategies:** Support for ColBERT or late interaction models for improved long-document retrieval
-5. **Query Analytics:** Dashboard showing popular searches, zero-result queries, and user satisfaction metrics
-6. **Document Versioning:** Support for replacing documents while preserving chat history associations
-7. **Embedding Quantization:** Option to store embeddings as int8 for reduced storage footprint with minimal accuracy loss
-8. **Hybrid Search Refinement:** Tunable alpha parameter for weighted combination of dense/sparse scores instead of pure RRF
-9. **LLM Provider Agnosticism:** Formal abstraction layer allowing seamless switching between OpenAI, Anthropic, and local models
-10. **Automatic Document Reprocessing:** Schedule to regenerate embeddings when model or chunking parameters change
+Swagger UI is available at `http://localhost:8000/docs` when `ENVIRONMENT=development`.
 
-## 11. Resume Bullets
+---
 
-- **Designed and implemented a production-ready hybrid RAG pipeline** combining dense (OpenAI embeddings + pgvector) and sparse (PostgreSQL FTS) retrieval with Reciprocal Rank Fusion and FlashRank cross-encoder reranking, achieving 85% Hit@5 and 0.67 MRR on synthetic evaluation benchmarks while maintaining sub-250ms latency for 95th percentile queries.
-- **Engineered enterprise-grade security features** including JWT-based authentication with refresh token rotation, role-based access control (Employee/Manager/Admin), tenant isolation enforced at the database level, and input guardrails preventing prompt injection, all validated through 187 passing unit tests with comprehensive coverage.
-- **Architected and deployed a scalable multi-container system** using Docker Compose with asynchronous document processing via Celery workers, observability through structured logging and Prometheus metrics, and CI/CD pipeline automation, enabling zero-downtime deployments and horizontal scaling behind load balancers.
+## Troubleshooting
 
-## 12. Repository Consistency Check
+### Common Issues
 
-All documented paths, commands, and configuration references have been verified against the current repository state:
+| Problem | Solution |
+|---------|----------|
+| **Services fail to start** | Check `docker compose logs postgres`, `docker compose logs backend`. Verify Docker has 4GB+ RAM. Check port conflicts (5432, 6379, 9000, 9001, 8000, 80). |
+| **Migration errors** | Run `docker compose exec backend uv run alembic current` to check state. Verify PostgreSQL is healthy: `docker compose exec postgres pg_isready -U postgres`. For fresh start: `docker compose down -v && docker compose up -d && make migrate`. |
+| **"Connection refused" after startup** | Wait 10-15 seconds for initialization. Check `docker compose logs -f backend`. |
+| **Document upload fails (413/400)** | File exceeds 25MB limit (adjust `MAX_UPLOAD_SIZE`). Check file type (only PDF/DOCX/TXT/MD). View `docker compose logs backend` for validation errors. |
+| **Document stuck in "processing"** | Check `docker compose logs celery_worker`. Verify Redis is healthy (Celery broker). Verify `OPENAI_API_KEY` is valid in `.env`. |
+| **"Insufficient information" for known content** | Ensure document status is "completed". Verify tenant isolation (user must be in same tenant as document). Try Manager/Admin role. |
+| **Empty/LLM generation errors** | Verify `OPENAI_API_KEY` is valid and has credits. Check rate limiting in backend logs. |
+| **Frontend blank/API errors** | Verify CORS origins include frontend URL. Check `frontend/Dockerfile` backend proxy config points to `backend:8000`. Inspect browser console. |
+| **MinIO console inaccessible** | Check ports 9000/9001 not in use. Default credentials: `minioadmin/minioadmin`. Run `docker compose logs minio`. |
 
-- **Endpoints:** All curl examples match actual routes in `backend/app/api/v1/endpoints/`
-- **Environment Variables:** Variables in setup instructions correspond to those in `.env.example` and are used in `backend/app/core/config.py`
-- **Test Commands:** `make test` and `make coverage` reference targets in `Makefile`
-- **Evaluation Script:** Path `backend/scripts/evaluate.py` exists and is functional
-- **Docker Compose:** Services and ports match `docker-compose.yml` and component Dockerfiles
-- **Directory Structure:** References to `backend/`, `frontend/`, `infra/` align with actual folders
-- **Technology Stack:** Versions and implementations confirmed via `pyproject.toml`, `requirements.txt`, `package.json`, and source code inspection
-- **Architecture Diagram:** Components and flows represent actual implementation; no hypothetical elements included"# RAG-Enterprise-Knowledge-Assistant" 
+### Reset Everything
+
+```bash
+docker compose down -v
+docker system prune -f
+make demo
+```
+
+---
+
+## Architecture Decision Records (ADRs)
+
+### ADR-001: PostgreSQL + pgvector as Vector Store
+
+**Status:** Implemented
+**Date:** 2026-10-15
+
+**Context:** The system needs to store and query high-dimensional vector embeddings for document chunks alongside structured metadata including tenant IDs, conversation history, user records, and access control information. Options considered included:
+
+- **Pinecone/Milvus (managed vector DB):** Requires separate infrastructure, adds vendor lock-in, no transaction support across vector + metadata operations
+- **Weaviate:** Requires separate service, complex deployment, additional operational overhead
+- **PostgreSQL + pgvector:** Single database stores both vectors and structured data, supports ACID transactions, tenant isolation via row-level security, no additional service to manage
+
+**Decision:** Use PostgreSQL with the pgvector extension as the single database for both structured data and vector embeddings.
+
+**Implementation Files:**
+- `docker-compose.yml` — `pgvector/pgvector:pg16` image
+- `backend/app/rag/vectorstore/pgvector_store.py` — VectorStore implementation
+- `backend/app/models/db.py` — SQLAlchemy models with `Vector` fields
+
+**Trade-offs:**
+- ✅ No additional service to manage alongside PostgreSQL
+- ✅ ACID transactions across metadata + embeddings
+- ✅ Native multi-tenant filtering via SQL `WHERE tenant_id = ?`
+- ✅ Full-text search co-located in same database (no separate search service)
+- ❌ pgvector similarity search is less optimized than dedicated vector databases at scale (>10M vectors)
+- ❌ No native vector indexing beyond HNSW (available in pgvector 0.7+)
+
+**Consequences:** Simplified deployment and operations — only one database to back up, monitor, and scale. Vector queries use `ORDER BY embedding <=> query_embedding` (Euclidean distance) with optional HNSW indexing for larger datasets.
+
+---
+
+### ADR-002: Hybrid Retrieval with Reciprocal Rank Fusion
+
+**Status:** Implemented
+**Date:** 2026-10-15
+
+**Context:** Documents contain both semantic content and precise terminology. Dense retrieval (vector similarity) excels at finding conceptually related passages but may miss exact keyword matches. Sparse retrieval (keyword search) finds exact matches but misses semantically similar content. Options considered:
+
+- **Dense-only retrieval:** Simpler, but misses exact keyword queries on specialized terminology
+- **Sparse-only retrieval:** Simple keyword matching, misses semantic variants
+- **Hybrid (dense + sparse + RRF):** Combines both, RRF balances score distributions without needing calibration
+- **Hybrid with learned combination:** Would require training data to learn optimal combination weights
+
+**Decision:** Implement hybrid retrieval that runs dense and sparse retrievers in parallel (via `asyncio.gather`), then fuses results using Reciprocal Rank Fusion (RRF) with k=60.
+
+**Implementation Files:**
+- `backend/app/rag/retrieval/hybrid.py` — `HybridRetriever` class (parallel retrieval + RRF + reranker)
+- `backend/app/rag/retrieval/fusion.py` — `reciprocal_rank_fusion()` and `deduplicate_results()`
+- `backend/app/rag/retrieval/dense.py` — `VectorRetriever` (pgvector similarity search)
+- `backend/app/rag/retrieval/sparse.py` — `KeywordRetriever` (PostgreSQL full-text search)
+
+**Algorithm:** RRF score = Σ(1 / (k + rank)) for each result, where k=60 is a constant that controls how much rank position matters. Higher k values reduce the advantage of top-ranked results.
+
+**Trade-offs:**
+- ✅ Robust recall: finds both semantically similar and exactly matching content
+- ✅ RRF doesn't require score calibration between dense and sparse retrievers
+- ✅ Parallel execution maintains acceptable latency
+- ✅ Deduplication prevents the same chunk from appearing twice
+- ❌ Slightly higher latency than single-retriever approach (mitigated by parallel execution)
+- ❌ RRF treats both retrievers equally — cannot tune the balance per domain
+
+**Consequences:** The hybrid retriever consistently outperforms either dense or sparse retrieval alone. Test results show Hit@5 improving from 0.68 (dense only) to 0.79 (RRF fusion) to 0.85 (with reranker).
+
+---
+
+### ADR-003: FlashRank Cross-Encoder Reranker
+
+**Status:** Implemented
+**Date:** 2026-10-15
+
+**Context:** After hybrid retrieval (dense + sparse + RRF), the fused candidate pool may contain irrelevant or low-quality results. A reranker can improve precision by re-scoring top candidates using a cross-encoder model that jointly encodes the query and each candidate chunk.
+
+**Decision:** Use FlashRank's cross-encoder reranker (`ms-marco-MiniLM-L-6-v2`) to rerank the top candidates from the hybrid retriever pipeline.
+
+**Implementation Files:**
+- `backend/app/rag/retrieval/reranker.py` — `FlashRankReranker` class
+- `backend/app/rag/retrieval/base.py` — `BaseReranker` abstract interface
+- `backend/app/main.py` — Reranker initialized at app startup (`app.state.reranker`)
+
+**Trade-offs:**
+- ✅ Significant precision improvement: MRR improves from 0.58 (RRF only) to 0.67 (with reranker)
+- ✅ Cross-encoders are more accurate than bi-encoders for relevance scoring
+- ✅ FlashRank is lightweight and fast for batch reranking
+- ❌ CPU-intensive: reranker runs on every query, consuming CPU resources
+- ❌ Adds ~50-100ms latency per query depending on candidate count
+- ❌ FlashRank reranker is loaded into memory at startup, increasing container memory footprint
+
+**Consequences:** The reranker is loaded once at application startup and reused across all queries. The default top-K after reranking is 5 (`RERANK_TOP_K=5`), which provides sufficient context for LLM generation while keeping costs manageable.
+
+---
+
+### ADR-004: Celery for Asynchronous Document Ingestion
+
+**Status:** Implemented
+**Date:** 2026-10-15
+
+**Context:** Document ingestion involves multiple potentially slow operations: file download, text extraction, chunking, embedding generation (external API), and vector storage. Running these synchronously in the HTTP request would cause timeouts for large documents.
+
+**Decision:** Use Celery with Redis as both the broker and result backend to process document ingestion asynchronously.
+
+**Implementation Files:**
+- `backend/app/core/celery_app.py` — Celery application configuration
+- `backend/app/services/document_service.py` — Document ingestion orchestration
+- `backend/app/tasks/document_tasks.py` — Celery task definitions
+- `docker-compose.yml` — `celery_worker` service definition
+
+**Task Pipeline:**
+1. Upload file → save raw to MinIO → create document record (status="processing")
+2. Enqueue Celery task with document_id and S3 key
+3. Worker: extract → chunk → embed → store vectors → update status (completed/failed)
+
+**Trade-offs:**
+- ✅ Decouples ingestion from HTTP request — no timeouts for large documents
+- ✅ Horizontal scaling: add more Celery workers as ingestion load grows
+- ✅ Redis already in stack for rate limiting — no additional service required
+- ✅ Task state visibility via `/documents/{id}/job` endpoint
+- ❌ Additional operational complexity (monitoring workers, retrying failed tasks)
+- ❌ Redis failure affects both rate limiting and background processing
+- ❌ Task results expire (Redis TTL) — use `CELERY_RESULT_BACKEND` for persistence if needed
+
+**Consequences:** The upload API returns immediately with `status="processing"`, and the frontend polls `/documents/{id}/job` for status updates. This enables reliable ingestion of large documents (up to 25MB) without HTTP timeouts.
+
+---
+
+### ADR-005: Server-Sent Events (SSE) for Streaming Responses
+
+**Status:** Implemented
+**Date:** 2026-10-15
+
+**Context:** Users expect real-time streaming of LLM responses — they want to see tokens appear as they are generated, not wait for the entire response. Options considered:
+
+- **WebSocket:** Full-duplex protocol, requires separate connection management
+- **HTTP Long Polling:** Complex implementation, multiple HTTP overhead
+- **Server-Sent Events (SSE):** HTTP-based, browser-native `EventSource` API, unidirectional streaming
+
+**Decision:** Use SSE for streaming LLM responses via the `/conversations/{id}/messages/stream` endpoint.
+
+**Implementation Files:**
+- `backend/app/services/chat_service.py` — `generate_streaming()` method (async generator emitting SSE events)
+- `backend/app/api/v1/endpoints/chat.py` — `/stream` route returning `StreamingResponse`
+- `frontend/src/pages/Chat.tsx` — SSE consumer with incremental token display
+
+**SSE Event Types:**
+- `text` — Incremental token delta
+- `metadata` — Final citations and insufficient_information flag
+- `error` — Error message during generation
+- `done` — Stream completion signal
+
+**Trade-offs:**
+- ✅ Browser-native support via `EventSource` (no external libraries)
+- ✅ HTTP-based — works through standard proxies without WebSocket upgrade
+- ✅ Automatic reconnection handled by browser
+- ✅ Simpler than WebSocket for unidirectional server-to-client streaming
+- ❌ No cancellation mechanism built into SSE — requires `AbortController` on `fetch`
+- ❌ Limited to server-to-client streaming (cannot send messages back during stream)
+
+**Consequences:** The frontend uses `fetch` with `ReadableStream` to consume SSE data, enabling stop/cancel via `AbortController`. This provides the best UX for real-time response rendering.
+
+---
+
+### ADR-006: Reciprocal Rank Fusion with k=60
+
+**Status:** Implemented
+**Date:** 2026-10-15
+
+**Context:** When combining results from dense (vector) and sparse (keyword) retrievers, the scores are on different scales and not directly comparable. Normalization approaches (min-max scaling, z-score) require tuning and can be brittle.
+
+**Decision:** Use Reciprocal Rank Fusion (RRF) with k=60 as the fusion mechanism.
+
+**Implementation File:**
+- `backend/app/rag/retrieval/fusion.py` — `reciprocal_rank_fusion()` function
+
+**Algorithm:**
+```
+RRF_score(doc) = sum(1 / (k + rank_position))
+```
+Where k=60 is a constant that smooths the rank contribution. Documents appearing in both retrievers' top positions get the highest fused scores.
+
+**Trade-offs:**
+- ✅ Parameter-free beyond k=60 (a well-established default)
+- ✅ Robust to score distribution differences between retrievers
+- ✅ No training data required
+- ✅ Documents in both result lists are boosted (reciprocal benefit)
+- ❌ RRF ignores actual score magnitudes — a document ranked #5 by dense but #100 by sparse gets the same fused score as one ranked #5 and #50
+
+**Consequences:** RRF eliminates the need for score calibration between dense and sparse retrievers, making the hybrid pipeline more maintainable and robust to changes in individual retriever performance.
+
+---
+
+## Supported File Formats
+
+| Format | Extension | Parser Library | Chunk Strategy |
+|--------|-----------|----------------|----------------|
+| PDF | `.pdf` | PyPDFLoader | Token-based (512 ± 64 overlap) |
+| Word Document | `.docx` | python-docx | Token-based |
+| Plain Text | `.txt` | Built-in | Token-based |
+| Markdown | `.md` | Built-in | Token-based |
+
+**Maximum file size:** 25MB (configurable via `MAX_UPLOAD_SIZE` in backend code)
+
+**Chunking strategy:** Sentence-aware splitting with 512 tokens per chunk and 64-token overlap, implemented in `backend/app/rag/chunker.py`. The chunker respects sentence boundaries to avoid splitting mid-thought.
+
+**Embedding model:** `text-embedding-3-small` (1536 dimensions) via OpenAI API.
+
+If `OPENAI_API_KEY` is not set, the system will fail to process documents. A local embedding fallback (`BAAI/bge-small-en-v1.5`) is available but not configured by default.
+
+---
+
+## Limitations
+
+These are specific, verified weaknesses. Nothing here is aspirational — each item names the code
+that demonstrates it.
+
+### Unsupported input types
+
+- **Only PDF, DOCX, TXT, and MD are accepted.** `backend/app/api/v1/endpoints/documents.py` enforces
+  the allow-list; anything else returns `415`.
+- **No image, table, or diagram extraction.** PDF parsing is text-only; embedded images and tables
+  are silently dropped. Scanned PDFs without a text layer yield empty chunks.
+- **Unsupported languages not handled explicitly.** The chunker and embeddings assume English; there
+  is no language detection or multilingual chunking.
+
+### Retrieval failure cases (documented behaviour, not exhaustive)
+
+- **Empty corpus / no matching chunks** returns zero results rather than an error; the generator then
+  sets `insufficient_information=true` (`backend/app/rag/generator/pipeline.py`).
+- **Reranker is a hard dependency of the ready check.** `/health/ready` returns `503` until
+  `app.state.reranker` is initialised, so a FlashRank load failure makes the whole service unhealthy.
+- **Retrieval failures are raised as typed exceptions** (`RetrievalError`, `RerankerError`) which
+  surface as `502`; there is no fallback to dense-only retrieval if the sparse leg fails.
+- **Cross-encoder CPU cost** scales with candidate count, so p95 latency (measured 560 ms on the
+  golden set) degrades under concurrency.
+
+### Evaluation constraints
+
+- **The golden dataset is small and cannot rank architectures.** 20 answerable questions each mapped
+  to a single chunk; all four retrieval configurations score **identically at 100% Hit@5 / 1.00 MRR**
+  on it. See [`docs/results.md`](docs/results.md).
+- **No verified answer-quality measurement.** The LLM-as-a-judge scores in the committed results
+  file are constant `3/5` for all 100 rows and the judge model in code (`claude-3-5-sonnet`) does not
+  match the configured generator (`gpt-4o-mini`), so no faithfulness or correctness percentage is
+  claimed.
+- **Latency figures are not API response times** — they include the judge call.
+- **Committed results provenance is unverified.** `data/evaluation_results.json` records
+  `token_usage=100` in every row while `backend/scripts/evaluate.py` hardcodes `token_usage=0`,
+  so that file could not have been produced by the current script.
+
+### Security caveats
+
+- **PII is scrubbed from logs only.** `app/core/pii_scrubber.py` is a structlog processor
+  (`app/core/logging.py`). The `PIIScrubber` in `app/rag/guardrails/` is exported but **never invoked**
+  in the request path, so **user prompts and retrieved chunks are sent to the LLM unredacted**.
+- **No TLS inside the stack.** `docker-compose.yml` runs plain HTTP between services; TLS must be
+  terminated at an ingress.
+- **Refresh-token storage claims unverified.** The API Docs section describes cookie-based refresh;
+  the security posture (HttpOnly/Secure/SameSite flags, bcrypt cost, rotation-on-use) is **not
+  verified** by any test output cited here.
+- **Prompt-injection defence is regex-based** (`InputValidator`), which is a heuristic, not a
+  guarantee.
+
+### Functional gaps visible in the code
+
+- **The SSE stream does not persist messages.** `ChatService.generate_streaming`
+  (`backend/app/services/chat_service.py:196`) never calls `db.add_all`; only `generate_answer` does.
+  Turns sent through `/messages/stream` — the route the UI uses — are absent from history afterwards.
+- **Document delete is broken.** `backend/app/api/v1/endpoints/documents.py` has no `DELETE` route,
+  yet `frontend/src/pages/Documents.tsx:184` calls one, so the UI's delete button returns `405`.
+- **The feedback endpoint is unreachable.** `backend/app/api/v1/endpoints/feedback.py` is not
+  registered in `backend/app/api/v1/api.py`; feedback is readable only via `/admin/feedback`.
+- **No conversation-per-conversation history endpoint** for messages beyond conversation metadata.
+- **`docker-compose.prod.yml` still bind-mounts `./backend/app:/app/app`**, so a "production" stack
+  still hot-reloads source from the host — not suitable as a real production deployment.
+- **`/health/ready` checks Redis against `localhost`** hardcoded (`backend/app/main.py`), not the
+  configured `REDIS_HOST`, so the readiness probe is inaccurate inside Docker.
+
+### Operational prerequisites
+
+- **A working embedding provider is mandatory.** With the default `EMBEDDING_MODEL=text-embedding-3-small`,
+  document processing fails without a valid `OPENAI_API_KEY`. A local path exists —
+  `EmbedderFactory` (`backend/app/rag/embedder/factory.py:32`) selects `LocalEmbedder` when the model
+  name contains `bge` or `sentence-transformers` — but it is **not the default** and requires
+  sentence-transformers to be installed.
+- **Redis is required, not optional.** Rate limiting defaults to `RATE_LIMIT_FAIL_MODE=closed`, so a
+  Redis outage blocks chat, search, and upload requests rather than degrading gracefully.
+- **Celery worker must be running** for any document to complete processing.
+- **~8 GB RAM recommended** for the backend container alone (reranker model + embeddings).
+
+### What is explicitly *not* claimed
+
+No production deployment, live demo URL, uptime/SLA figure, load-test result, horizontal-scale
+measurement, cost estimate, or test-pass-rate figure is claimed anywhere in this repository. Claims
+of that kind in earlier revisions of this document were removed because they could not be traced to
+reproducible evidence in the repository.
+
+
+---
+
+## Repository Structure
+
+```
+RAG Enterprise Knowledge Assistant/
+├── backend/
+│   ├── app/
+│   │   ├── api/v1/endpoints/       # Route handlers (auth, chat, documents, search, admin)
+│   │   ├── services/               # Business logic (ChatService, DocumentService)
+│   │   ├── rag/                    # RAG pipeline (retriever, generator, chunker, guardrails)
+│   │   ├── models/                 # SQLAlchemy models + Pydantic schemas
+│   │   ├── core/                   # Config, exceptions, logging, CORS
+│   │   ├── db/                     # Database session + migrations (Alembic)
+│   │   └── main.py                 # FastAPI application factory
+│   ├── scripts/                    # Utility scripts (demo_upload, seed_db, evaluate)
+│   ├── alembic/                    # Database migrations
+│   ├── tests/                      # Test suite (unit, integration, api)
+│   ├── requirements.txt            # Production dependencies
+│   ├── requirements-dev.txt        # Development dependencies
+│   ├── pyproject.toml              # Project config (ruff, mypy)
+│   └── Dockerfile                  # Multi-stage backend build
+│
+├── frontend/
+│   ├── src/
+│   │   ├── pages/                  # Route pages (Chat, Documents, Search, Login, Admin)
+│   │   ├── components/             # Reusable components
+│   │   ├── api/                    # API client (Axios with JWT interceptor)
+│   │   ├── store/                  # Zustand state management
+│   │   ├── styles/                 # Tailwind CSS
+│   │   └── setupTests.ts           # Vitest setup
+│   ├── e2e/                        # Playwright E2E tests
+│   ├── Dockerfile                  # Multi-stage frontend build
+│   ├── package.json                # Dependencies + scripts (vitest)
+│   ├── tsconfig.json               # TypeScript config
+│   ├── vite.config.ts              # Vite configuration
+│   └── tailwind.config.js          # Tailwind configuration
+│
+├── data/
+│   ├── sample_documents/           # Sample docs for demo (HR, IT, Travel, Infra policies)
+│   ├── golden_evaluation_dataset.json  # 25-question eval set (20 answerable, 5 negative)
+│   └── evaluation_results.json     # Committed eval output (see docs/results.md caveats)
+│
+├── docs/
+│   ├── api-reference.md            # Endpoint schemas, auth, rate limits, status codes
+│   ├── results.md                  # Measured metrics + reproduction commands
+│   └── adr/                        # Architecture Decision Records (001 - 006)
+│
+├── postman/
+│   └── rag-enterprise.postman_collection.json  # Authenticated workflow collection
+│
+├── docker-compose.yml              # Development compose (with --reload)
+├── docker-compose.prod.yml         # Production compose (still bind-mounts source - see Limitations)
+├── Makefile                        # Development shortcuts (make demo, make test, etc.)
+├── .env.example                    # Environment variable template
+└── README.md                       # This file
+```

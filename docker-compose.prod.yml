@@ -1,14 +1,137 @@
+version: '3.8'
+
 services:
-  backend:
+  postgres:
+    image: postgres:16-alpine
+    container_name: rag_postgres
+    restart: unless-stopped
     environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-rag_knowledge_db}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-rag_knowledge_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - rag_network
+
+  redis:
+    image: redis:7-alpine
+    container_name: rag_redis
+    restart: unless-stopped
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - rag_network
+
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    container_name: rag_minio
+    restart: unless-stopped
+    ports:
+      - "${MINIO_PORT:-9000}:9000"
+      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    volumes:
+      - minio_data:/data
+    command: server /data --console-address ":9001"
+    networks:
+      - rag_network
+    deploy:
+      resources:
+        limits:
+          cpus: 512
+          memory: 1G
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: rag_backend
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:-postgres}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-postgres}
+      - POSTGRES_DB=${POSTGRES_DB:-rag_knowledge_db}
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://redis:6379/2
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
       - ENVIRONMENT=production
-      # In production, DO NOT use .env files for secrets. 
-      # Pass them securely via CI/CD orchestrators or Docker Secrets.
       - LOG_LEVEL=INFO
-    # Remove volume mount for live reloading
-    volumes: []
-    # Use standard uvicorn without --reload, and use worker processes
-    command: ["gunicorn", "app.main:app", "--workers", "4", "--worker-class", "uvicorn.workers.UvicornWorker", "--bind", "0.0.0.0:8000"]
+      - APP_NAME=RAG Enterprise Knowledge Assistant
+      - API_V1_STR=/api/v1
+      - MINIO_ROOT_USER=${MINIO_ROOT_USER:-minioadmin}
+      - MINIO_ROOT_PASSWORD=${MINIO_ROOT_PASSWORD:-minioadmin}
+      - S3_ENDPOINT_URL=http://minio:9000
+      - S3_BUCKET_NAME=${S3_BUCKET_NAME:-rag-documents}
+      - S3_REGION=us-east-1
+      - S3_ACCESS_KEY_ID=${S3_ACCESS_KEY_ID:-minioadmin}
+      - S3_SECRET_ACCESS_KEY=${S3_SECRET_ACCESS_KEY:-minioadmin}
+      - EMBEDDING_MODEL=${EMBEDDING_MODEL:-text-embedding-3-small}
+      - LLM_MODEL=${LLM_MODEL:-gpt-4o-mini}
+      - LLM_TEMPERATURE=0.1
+      - LLM_MAX_TOKENS=1024
+      - CHUNK_SIZE=512
+      - CHUNK_OVERLAP=64
+      - RETRIEVAL_TOP_K=20
+      - RERANK_TOP_K=5
+      - CONFIDENCE_THRESHOLD=0.40
+      - VECTOR_DIM=1536
+      - MAX_MESSAGE_LENGTH=8000
+      - RATE_LIMIT_BACKEND=redis
+      - RATE_LIMIT_BACKEND_URL=redis://redis:6379/0
+      - RATE_LIMIT_FAIL_MODE=closed
+      - RATE_LIMIT_REFILL_INTERVAL=60
+      - RATE_LIMIT_BURST_MULTIPLIER=1.5
+      - RATE_LIMIT_TRUSTED_PROXIES=10.0.0.0/8,172.16.0.0/12
+      - RATE_LIMIT_PROXY_HEADERS=X-Forwarded-For,X-Real-IP
+      - RATE_LIMIT_CHAT_MESSAGE_USER=10
+      - RATE_LIMIT_CHAT_MESSAGE_TENANT=100
+      - RATE_LIMIT_SEARCH_USER=20
+      - RATE_LIMIT_SEARCH_TENANT=300
+      - RATE_LIMIT_UPLOAD_USER=5
+      - RATE_LIMIT_UPLOAD_TENANT=50
+      - RATE_LIMIT_UPLOAD_IP=20
+      - RATE_LIMIT_AUTH_IP=10
+    volumes:
+      - ./backend/app:/app/app
+      - rag_temp_uploads:/tmp/rag_uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    networks:
+      - rag_network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import redis; r = redis.Redis(host='redis', port=6379); r.ping()"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    command: ["celery", "-A", "app.core.celery_app", "worker", "--loglevel=info"]
     deploy:
       resources:
         limits:
@@ -19,26 +142,24 @@ services:
           memory: 2G
 
   frontend:
-    # In production, Nginx runs on standard ports. 
-    # Usually you would put an API Gateway / Load Balancer in front of this handling HTTPS.
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: rag_frontend
+    restart: unless-stopped
     ports:
       - "80:80"
-    deploy:
-      resources:
-        limits:
-          cpus: '1'
-          memory: 1G
+    depends_on:
+      - backend
+    networks:
+      - rag_network
 
-  postgres:
-    # Ensure backups are configured in prod
-    deploy:
-      resources:
-        limits:
-          memory: 4G
+networks:
+  rag_network:
+    driver: bridge
 
-
-  redis:
-    deploy:
-      resources:
-        limits:
-          memory: 2G
+volumes:
+  postgres_data:
+  redis_data:
+  minio_data:
+  rag_temp_uploads:

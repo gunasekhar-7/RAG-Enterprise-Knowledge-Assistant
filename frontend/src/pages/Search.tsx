@@ -4,8 +4,7 @@ import { apiClient } from '../api/client';
 
 export const Search: React.FC = () => {
   const [query, setQuery] = useState('');
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const [results, setResults] = useState<any[]>([]);
+    const [results, setResults] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [hasSearched, setHasSearched] = useState(false);
 

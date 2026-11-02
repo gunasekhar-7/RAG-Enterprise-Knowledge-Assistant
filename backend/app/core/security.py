@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import jwt
@@ -25,7 +25,7 @@ def get_password_hash(password: str) -> str:
 
 def _get_utc_now() -> datetime:
     """Get current UTC time with timezone awareness."""
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _validate_algorithm(algorithm: str) -> str:

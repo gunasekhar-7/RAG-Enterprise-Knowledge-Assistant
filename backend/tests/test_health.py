@@ -16,5 +16,5 @@ async def test_health_live_endpoint(client: AsyncClient) -> None:
     response = await client.get("/health/live")
     assert response.status_code == 200
     data = response.json()
-    assert data["status"] == "healthy"
+    assert data["status"] == "alive"
     assert data["version"] == "0.1.0"

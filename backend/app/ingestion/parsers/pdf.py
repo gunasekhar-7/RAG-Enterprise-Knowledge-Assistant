@@ -2,7 +2,7 @@
 
 from typing import Any
 
-import fitz  # PyMuPDF
+import pymupdf as fitz  # PyMuPDF
 
 from app.core.logging import logger
 from app.ingestion.exceptions import CorruptDocumentError, DocumentParsingError
@@ -12,6 +12,9 @@ from app.ingestion.parsers.base import BaseParser
 
 class PDFParser(BaseParser):
     """Parses PDF documents into per-page extracted segments while preserving exact 1-indexed page numbers."""
+
+    # Minimum text length to consider a page "textual" (not scanned)
+    MIN_TEXT_LENGTH_FOR_TEXTUAL_PAGE = 50
 
     def parse(
         self, content: bytes, metadata: DocumentMetadata
@@ -49,18 +52,29 @@ class PDFParser(BaseParser):
                 "format": doc_meta.get("format") or "PDF",
             }
 
+            # Track scanned pages for OCR detection
+            scanned_pages: list[int] = []
+            total_text_chars = 0
+
             # Iterate over all pages (1-indexed page numbering)
             for page_idx in range(total_pages):
                 page = doc.load_page(page_idx)
                 raw_text = page.get_text("text")
                 clean_page_text = self.clean_text(raw_text)
 
-                # Page dimensions and rotation metadata
-                page_meta = {
+                # Detect scanned/image-only pages (very little extractable text)
+                text_length = len(clean_page_text.strip())
+                total_text_chars += text_length
+
+                page_meta: dict[str, Any] = {
                     "width": page.rect.width,
                     "height": page.rect.height,
                     "rotation": page.rotation,
+                    "is_scanned": text_length < self.MIN_TEXT_LENGTH_FOR_TEXTUAL_PAGE,
                 }
+
+                if page_meta["is_scanned"]:
+                    scanned_pages.append(page_idx + 1)
 
                 extracted_pages.append(
                     ExtractedPage(
@@ -70,10 +84,23 @@ class PDFParser(BaseParser):
                     )
                 )
 
+            # Add document-level info about scanned content
+            if scanned_pages:
+                extracted_meta["scanned_pages"] = scanned_pages
+                extracted_meta["has_scanned_content"] = True
+                logger.warning(
+                    "pdf_contains_scanned_pages",
+                    filename=metadata.filename,
+                    scanned_pages=scanned_pages,
+                    total_pages=total_pages,
+                )
+
             logger.info(
                 "pdf_parsed_successfully",
                 filename=metadata.filename,
                 total_pages=len(extracted_pages),
+                scanned_pages=len(scanned_pages),
+                total_text_chars=total_text_chars,
             )
 
         except CorruptDocumentError:

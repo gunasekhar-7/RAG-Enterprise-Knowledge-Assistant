@@ -2,15 +2,26 @@
 
 import re
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from typing import Any
 
 from app.ingestion.models import DocumentMetadata, ExtractedPage
+
+
+@dataclass
+class ParsedSection:
+    """Represents a logical section within a document."""
+    heading: str | None
+    level: int  # 1=top-level, 2=subsection, etc.
+    text: str
+    page_number: int
 
 
 class BaseParser(ABC):
     """Abstract interface that all document format parsers must implement."""
 
     @abstractmethod
-    def parse(self, content: bytes, metadata: DocumentMetadata) -> tuple[list[ExtractedPage], dict]:
+    def parse(self, content: bytes, metadata: DocumentMetadata) -> tuple[list[ExtractedPage], dict[str, Any]]:
         """Parses document bytes into a sequence of extracted pages and extracted metadata.
 
         Args:

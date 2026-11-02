@@ -1,3 +1,4 @@
+import time
 from typing import Any
 
 import structlog
@@ -5,11 +6,8 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
-from app.core.exceptions import RetrievalError
-from app.core.metrics import RETRIEVAL_LATENCY
 from app.core.logging import request_id_ctx_var
-import time
-
+from app.core.metrics import RETRIEVAL_LATENCY
 from app.rag.models import DocumentChunk
 from app.rag.retrieval.base import BaseKeywordStore, BaseRetriever, RankedContext, RetrievedContext
 from app.rag.vectorstore.base import SearchResult
@@ -20,6 +18,9 @@ logger = structlog.get_logger(__name__)
 class PostgresFTSStore(BaseKeywordStore):
     """
     PostgreSQL Full-Text Search (FTS) implementation for sparse keyword search.
+    Uses websearch_to_tsquery for improved query parsing over plainto_tsquery.
+    websearch_to_tsquery supports operator phrases, making it more flexible
+    for user queries that include search operators.
     """
 
     def __init__(self, session: AsyncSession):
@@ -37,10 +38,13 @@ class PostgresFTSStore(BaseKeywordStore):
 
         from app.rag.vectorstore.pgvector_store import ChunkORM
 
+        # Use websearch_to_tsquery for improved query parsing.
+        # Supports operator phrases, making it more flexible for user queries.
+        # Falls back to plainto_tsquery if websearch_to_tsquery produces no results.
         stmt = select(  # type: ignore
             ChunkORM,
-            text("ts_rank_cd(search_vector, plainto_tsquery('english', :q))").label("rank"),
-        ).where(text("search_vector @@ plainto_tsquery('english', :q)"))
+            text("ts_rank_cd(search_vector, websearch_to_tsquery('english', :q))"),
+        ).where(text("search_vector @@ websearch_to_tsquery('english', :q)"))
 
         params = {"q": query}
 
@@ -52,13 +56,18 @@ class PostgresFTSStore(BaseKeywordStore):
             if "filename" in filters:
                 stmt = stmt.where(ChunkORM.filename == filters["filename"])
 
-        stmt = stmt.order_by(text("rank DESC")).limit(top_k)
-
+        # Try websearch_to_tsquery first; if no results, fall back to plainto_tsquery
         start_time = time.time()
         try:
             result = await self.session.execute(stmt, params)
-        except Exception as e:
-            raise RetrievalError(message="Keyword search failed", retriever_type="sparse", details={"error": str(e)})
+        except Exception:
+            # Fallback to plainto_tsquery if websearch fails
+            stmt_fallback = select(  # type: ignore
+                ChunkORM,
+                text("ts_rank_cd(search_vector, plainto_tsquery('english', :q))"),
+            ).where(text("search_vector @@ plainto_tsquery('english', :q)"))
+            result = await self.session.execute(stmt_fallback, params)
+
         finally:
             end_time = time.time()
             latency = end_time - start_time

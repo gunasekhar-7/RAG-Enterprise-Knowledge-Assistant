@@ -3,7 +3,7 @@
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class ChunkMetadata(BaseModel):
@@ -22,6 +22,7 @@ class ChunkMetadata(BaseModel):
         default_factory=dict, description="Custom tenant or domain metadata"
     )
     embedding_model: str | None = Field(None, description="Name of the embedding model used")
+    embedding_dimension: int | None = Field(None, description="Dimension of the embedding vector")
 
 
 class DocumentChunk(BaseModel):
@@ -33,7 +34,9 @@ class DocumentChunk(BaseModel):
     document_id: UUID = Field(...)
     text: str = Field(..., min_length=1, description="Passage text content")
     metadata: ChunkMetadata
-    embedding: list[float] | None = Field(None, description="The vector representation of the text")
+    embedding: list[float] | None = Field(default=None, description="Dense vector embedding")
+
+    model_config = ConfigDict(extra="allow")
 
     @property
     def citation_source(self) -> str:
@@ -44,7 +47,13 @@ class DocumentChunk(BaseModel):
 
 
 class ChunkingConfig(BaseModel):
-    """Fine-grained configuration for experimental tuning of the chunking engine."""
+    """Fine-grained configuration for experimental tuning of the chunking engine.
+
+    Each parameter is deliberately exposed so that quality experiments can be
+    reproduced by changing one value at a time and running the chunking pipeline
+    on the same document set.  Do not enable multiple unrelated changes in a
+    single run.
+    """
 
     chunk_size: int = Field(
         default=512,
@@ -86,4 +95,33 @@ class ChunkingConfig(BaseModel):
             " ",  # Words
             "",  # Character fallback
         ]
+    )
+    # --- Semantic / structural chunking controls ---
+    # When use_semantic_chunking is False (default), the chunker behaves exactly
+    # as it has historically: recursive-separator splitting with overlap.
+    # When True, the chunker may use sentence-level boundaries and TF-IDF-based
+    # segment detection.  This flag is intentionally narrow so that experiments
+    # can isolate its effect.
+    use_semantic_chunking: bool = Field(
+        default=False,
+        description="If True, enable sentence-aware semantic segment splitting.",
+    )
+    # When use_parent_child is False (default), chunks are flat index entries.
+    # When True, each logical document produces a parent chunk (one per page or
+    # per major section) and child chunks (one per paragraph/subsection).  The
+    # parent chunk's text summarises its children; child chunks carry the full
+    # paragraph text.  This is only enabled when the document parser has already
+    # extracted page-level and section-level metadata.
+    use_parent_child: bool = Field(
+        default=False,
+        description="If True, produce parent-child chunk pairs for hierarchical retrieval.",
+    )
+    # Parent chunk size as a fraction of the configured chunk_size.  When
+    # use_parent_child is True, the parent is made smaller so that the child
+    # provides the detailed context.
+    parent_chunk_fraction: float = Field(
+        default=0.5,
+        ge=0.1,
+        le=0.9,
+        description="Fraction of chunk_size used for parent chunks (0.5 = half).",
     )

@@ -4,6 +4,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 from uuid import UUID, uuid4
 
+from app.core.config import settings
 from app.core.logging import logger
 from app.ingestion.exceptions import DuplicateDocumentError
 from app.ingestion.models import DocumentMetadata, ParsedDocument
@@ -134,3 +135,77 @@ class DocumentIngestionPipeline:
         )
 
         return parsed_document
+
+    async def delete_source_file(self, storage_key: str) -> None:
+        """
+        Delete the source file from object storage (MinIO/S3).
+
+        This is called during document deletion to clean up the original uploaded file.
+        """
+        try:
+            from minio import Minio
+
+            client = Minio(
+                endpoint=settings.S3_ENDPOINT_URL.replace("http://", "").replace("https://", ""),
+                access_key=settings.S3_ACCESS_KEY_ID,
+                secret_key=settings.S3_SECRET_ACCESS_KEY,
+                secure=settings.S3_ENDPOINT_URL.startswith("https"),
+                region=settings.S3_REGION,
+            )
+
+            if client.bucket_exists(settings.S3_BUCKET_NAME):
+                client.remove_object(settings.S3_BUCKET_NAME, storage_key)
+                logger.info("source_file_deleted", storage_key=storage_key)
+            else:
+                logger.warning("bucket_not_found_during_source_delete", bucket=settings.S3_BUCKET_NAME, storage_key=storage_key)
+
+        except Exception as e:
+            logger.error("source_file_deletion_failed", storage_key=storage_key, error=str(e))
+            raise
+
+    async def upload_source_file(self, file_path: str, storage_key: str) -> None:
+        """
+        Upload a source file to object storage (MinIO/S3).
+
+        Args:
+            file_path: Local file path to upload
+            storage_key: Canonical storage key in the bucket
+
+        Raises:
+            - FileNotFoundError: If the local file does not exist
+            - ObjectStorageError: If the upload fails
+        """
+        import aiofiles
+
+        try:
+            # Check if file exists
+            import os
+            if not os.path.exists(file_path):
+                raise FileNotFoundError(f"Source file not found: {file_path}")
+
+            # Upload file async with aiofiles
+            async with aiofiles.open(file_path, "rb") as f:
+                content = await f.read()
+
+            # Put object into MinIO/S3 bucket
+            from minio import Minio
+
+            client = Minio(
+                endpoint=settings.S3_ENDPOINT_URL.replace("http://", "").replace("https://", ""),
+                access_key=settings.S3_ACCESS_KEY_ID,
+                secret_key=settings.S3_SECRET_ACCESS_KEY,
+                secure=settings.S3_ENDPOINT_URL.startswith("https"),
+                region=settings.S3_REGION,
+            )
+
+            if not client.bucket_exists(settings.S3_BUCKET_NAME):
+                client.make_bucket(settings.S3_BUCKET_NAME)
+
+            client.put_object(settings.S3_BUCKET_NAME, storage_key, content)
+            logger.info("source_file_uploaded", storage_key=storage_key, size_bytes=len(content))
+
+        except FileNotFoundError:
+            raise
+        except Exception as e:
+            logger.error("source_file_upload_failed", storage_key=storage_key, error=str(e))
+            raise

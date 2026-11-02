@@ -22,6 +22,15 @@ class GenerationResult(BaseModel):
         default=False,
         description="True if the context lacked the necessary information to answer fully.",
     )
+    prompt_tokens: int = Field(
+        default=0, description="Number of tokens in the LLM prompt"
+    )
+    completion_tokens: int = Field(
+        default=0, description="Number of tokens in the LLM completion"
+    )
+    total_tokens: int = Field(
+        default=0, description="Total number of tokens used (prompt + completion)"
+    )
 
 
 class BaseLLM:

@@ -28,6 +28,13 @@ class ContextFormatter:
         """
         Takes a ranked list of chunks and builds a formatted string suitable for the LLM.
         Stops appending chunks if the token limit is reached.
+
+        Each chunk block includes:
+        - Document number (1-indexed)
+        - Source citation (filename + page number)
+        - Chunk ID for reference
+        - Section heading if available
+        - Sanitized content text
         """
         if not chunks:
             return "No documents were retrieved for this query."
@@ -36,12 +43,25 @@ class ContextFormatter:
         current_tokens = 0
 
         for i, chunk in enumerate(chunks, 1):
-            sanitized_text = chunk.text.replace("<context>", "[context]").replace(
+            # Sanitize text markers
+            sanitized_text = chunk.text.replace(
+                "<<<<ENTERPRISE CONTEXT START>>>>", "[[ENTERPRISE CONTEXT START]]"
+            ).replace(
+                "<<<<ENTERPRISE CONTEXT END>>>>", "[[ENTERPRISE CONTEXT END]]"
+            ).replace("<context>", "[context]").replace(
                 "</context>", "[/context]"
             )
+
+            # Build source citation with filename and page number
+            # Include section heading if available
+            citation_parts = [chunk.citation]
+            if chunk.metadata.get("section_heading"):
+                citation_parts.append(f"Section: {chunk.metadata['section_heading']}")
+            citation_str = " | ".join(citation_parts)
+
             block = (
                 f"--- Document [{i}] ---\n"
-                f"Source: {chunk.citation}\n"
+                f"Source: {citation_str}\n"
                 f"Chunk ID: {chunk.chunk_id}\n"
                 f"Content: <![CDATA[{sanitized_text}]]>\n"
             )

@@ -3,9 +3,9 @@ from typing import Any
 
 import structlog
 
-from app.core.exceptions import RetrievalError, RerankerError
+from app.core.exceptions import RerankerError, RetrievalError
 from app.rag.retrieval.base import BaseReranker, BaseRetriever, RankedContext
-from app.rag.retrieval.fusion import reciprocal_rank_fusion
+from app.rag.retrieval.fusion import deduplicate_results, reciprocal_rank_fusion
 
 logger = structlog.get_logger(__name__)
 
@@ -14,6 +14,7 @@ class HybridRetriever(BaseRetriever):
     """
     Advanced Retriever coordinating Dense + Sparse parallel retrieval,
     Reciprocal Rank Fusion, and Cross-Encoder Reranking.
+    Includes optional deduplication of final results.
     """
 
     def __init__(
@@ -23,6 +24,7 @@ class HybridRetriever(BaseRetriever):
         reranker: BaseReranker | None = None,
         default_top_k: int = 5,
         candidate_pool_size: int = 20,
+        deduplicate: bool = True,
     ):
         """
         Args:
@@ -31,12 +33,14 @@ class HybridRetriever(BaseRetriever):
             reranker: Optional cross-encoder for final scoring.
             default_top_k: Final number of chunks to return.
             candidate_pool_size: How many chunks to pull from each retriever for fusion.
+            deduplicate: If True, deduplicate final results by chunk_id and filename.
         """
         self.dense_retriever = dense_retriever
         self.sparse_retriever = sparse_retriever
         self.reranker = reranker
         self.default_top_k = default_top_k
         self.candidate_pool_size = candidate_pool_size
+        self.deduplicate = deduplicate
 
     async def retrieve(
         self, query: str, top_k: int | None = None, filters: dict[str, Any] | None = None
@@ -73,7 +77,11 @@ class HybridRetriever(BaseRetriever):
             logger.info("No candidates found in either retriever")
             return RankedContext(query=query, results=[], total_found=0)
 
-        # 3. Rerank if a reranker is provided
+        # 3. Deduplicate results if configured
+        if self.deduplicate:
+            fused_results = deduplicate_results(fused_results, by_chunk_id=True, by_filename=False)
+
+        # 4. Rerank if a reranker is provided
         if self.reranker:
             try:
                 final_results = await self.reranker.rerank(query=query, results=fused_results, top_k=k)

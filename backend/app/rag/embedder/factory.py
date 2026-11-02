@@ -1,9 +1,9 @@
-import asyncio
 import structlog
 
 from app.core.config import settings
 from app.rag.embedder.base import BaseEmbedder
-from app.rag.embedder.local import LocalEmbedder
+
+# LocalEmbedder imported lazily
 from app.rag.embedder.openai_embedder import OpenAIEmbedder
 
 logger = structlog.get_logger(__name__)
@@ -31,6 +31,7 @@ class EmbedderFactory:
 
         if "bge" in model_name.lower() or "sentence-transformers" in model_name.lower():
             # Local embedding model
+            from app.rag.embedder.local import LocalEmbedder
             embedder = LocalEmbedder(model_name=model_name)
             await embedder.initialize()
         elif "text-embedding" in model_name.lower():

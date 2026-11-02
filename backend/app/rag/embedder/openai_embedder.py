@@ -1,4 +1,5 @@
 import asyncio
+
 import litellm
 import structlog
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
@@ -42,14 +43,18 @@ class OpenAIEmbedder(BaseEmbedder):
         retry=retry_if_exception_type(litellm.exceptions.RateLimitError),
         reraise=True,
     )
-    def _embed_text_sync(self, text: str) -> list[float]:
+    def _embed_text_sync(self, text: str, request_id: str | None = None) -> list[float]:
         """Synchronous embedding for single text (for use in thread pool)."""
         try:
+            metadata: list[tuple[str, str]] = []
+            if request_id:
+                metadata.append(("X-Request-ID", request_id))
             response = litellm.embedding(
                 model=self._model_name,
                 input=text,
                 api_key=settings.OPENAI_API_KEY.get_secret_value(),
                 dimensions=self._dimension,
+                metadata=metadata,
             )
             return response.data[0]["embedding"]  # type: ignore
         except Exception as e:
@@ -62,17 +67,21 @@ class OpenAIEmbedder(BaseEmbedder):
         retry=retry_if_exception_type(litellm.exceptions.RateLimitError),
         reraise=True,
     )
-    def _embed_batch_sync(self, texts: list[str]) -> list[list[float]]:
+    def _embed_batch_sync(self, texts: list[str], request_id: str | None = None) -> list[list[float]]:
         """Synchronous embedding for batch (for use in thread pool)."""
         if not texts:
             return []
 
         try:
+            metadata: list[tuple[str, str]] = []
+            if request_id:
+                metadata.append(("X-Request-ID", request_id))
             response = litellm.embedding(
                 model=self._model_name,
                 input=texts,
                 api_key=settings.OPENAI_API_KEY.get_secret_value(),
                 dimensions=self._dimension,
+                metadata=metadata,
             )
             # The response.data list is guaranteed to be in the same order as the input
             embeddings = [item["embedding"] for item in response.data]
@@ -83,10 +92,10 @@ class OpenAIEmbedder(BaseEmbedder):
             )
             raise
 
-    async def embed_text(self, text: str) -> list[float]:
+    async def embed_text(self, text: str, request_id: str | None = None) -> list[float]:
         """Embed a single string asynchronously."""
-        return await asyncio.to_thread(self._embed_text_sync, text)
+        return await asyncio.to_thread(self._embed_text_sync, text, request_id=request_id)
 
-    async def embed_batch(self, texts: list[str]) -> list[list[float]]:
+    async def embed_batch(self, texts: list[str], request_id: str | None = None) -> list[list[float]]:
         """Embed a batch of strings asynchronously."""
-        return await asyncio.to_thread(self._embed_batch_sync, texts)
+        return await asyncio.to_thread(self._embed_batch_sync, texts, request_id=request_id)

@@ -1,4 +1,5 @@
 import asyncio
+
 import structlog
 from flashrank import Ranker, RerankRequest
 

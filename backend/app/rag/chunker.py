@@ -1,10 +1,10 @@
 """Production-quality document chunking engine with token bounds, page preservation, and section tracking."""
 
-import contextlib
 import re
 
 import tiktoken
 
+from app.core.config import settings
 from app.core.logging import logger
 from app.ingestion.models import ParsedDocument
 from app.rag.models import ChunkingConfig, ChunkMetadata, DocumentChunk
@@ -158,7 +158,7 @@ class DocumentChunker:
 
         return overlapped_chunks
 
-    def chunk_document(self, document: ParsedDocument) -> list[DocumentChunk]:
+    def chunk_document(self, document: ParsedDocument, tenant_id: str | None = None, embedding_model_name: str | None = None) -> list[DocumentChunk]:
         """Transforms a ParsedDocument into a sequence of DocumentChunk objects.
 
         Preserves:
@@ -216,16 +216,19 @@ class DocumentChunker:
 
         import uuid
 
-        tenant_id = document.id
-        tenant_id_str = document.metadata.custom_metadata.get("tenant_id")
-        if not tenant_id_str and document.storage_key:
-            parts = document.storage_key.split("/")
-            if len(parts) >= 2:
-                tenant_id_str = parts[0]
-
-        if tenant_id_str:
-            with contextlib.suppress(ValueError):
-                tenant_id = uuid.UUID(str(tenant_id_str))
+        # Resolve tenant_id explicitly passed in (preferred) or from document metadata
+        resolved_tenant_id: uuid.UUID
+        if tenant_id:
+            resolved_tenant_id = uuid.UUID(tenant_id)
+        else:
+            tenant_id_str = document.metadata.custom_metadata.get("tenant_id")
+            if not tenant_id_str and document.storage_key:
+                parts = document.storage_key.split("/")
+                if len(parts) >= 2:
+                    tenant_id_str = parts[0]
+            if not tenant_id_str:
+                raise ValueError(f"Cannot determine tenant_id for document {document.id}. Must provide tenant_id explicitly.")
+            resolved_tenant_id = uuid.UUID(str(tenant_id_str))
 
         for i, chunk_text in enumerate(overlapped_chunks):
             clean_chunk_text = chunk_text.strip()
@@ -281,7 +284,7 @@ class DocumentChunker:
 
             chunk_meta = ChunkMetadata(  # type: ignore
                 document_id=document.id,
-                tenant_id=tenant_id,
+                tenant_id=resolved_tenant_id,
                 chunk_index=global_chunk_idx,
                 page_number=page_start,
                 page_end=page_end,
@@ -290,6 +293,8 @@ class DocumentChunker:
                 token_count=chunk_token_count,
                 char_count=len(clean_chunk_text),
                 custom_metadata=document.metadata.custom_metadata,
+                embedding_model=embedding_model_name,
+                embedding_dimension=settings.VECTOR_DIM if embedding_model_name else None,
             )
 
             chunks.append(

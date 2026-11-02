@@ -41,37 +41,12 @@ class TextParser(BaseParser):
                 "format": metadata.file_type.value,
             }
 
-            # Split into sections if Markdown has headers, or by word thresholds
-            words = cleaned_text.split()
-            if not words:
-                extracted_pages.append(
-                    ExtractedPage(page_number=1, text="", metadata={"type": "empty_text"})
-                )
+            if metadata.file_type == DocumentType.MARKDOWN:
+                # For Markdown, split by headings to preserve section structure
+                extracted_pages = self._parse_markdown_by_headings(cleaned_text)
             else:
-                chunk_words: list[str] = []
-                current_page = 1
-
-                for word in words:
-                    chunk_words.append(word)
-                    if len(chunk_words) >= self.WORDS_PER_PAGE:
-                        extracted_pages.append(
-                            ExtractedPage(
-                                page_number=current_page,
-                                text=" ".join(chunk_words),
-                                metadata={"type": "text_section"},
-                            )
-                        )
-                        chunk_words = []
-                        current_page += 1
-
-                if chunk_words:
-                    extracted_pages.append(
-                        ExtractedPage(
-                            page_number=current_page,
-                            text=" ".join(chunk_words),
-                            metadata={"type": "text_section"},
-                        )
-                    )
+                # For plain text, segment by word thresholds
+                extracted_pages = self._segment_text_by_words(cleaned_text)
 
             logger.info(
                 "text_document_parsed",
@@ -86,3 +61,97 @@ class TextParser(BaseParser):
             ) from err
 
         return extracted_pages, extracted_meta
+
+    def _parse_markdown_by_headings(self, text: str) -> list[ExtractedPage]:
+        """Parse Markdown by splitting on headings (#, ##, ###) to preserve section structure."""
+        # Split by markdown headings (# through ######)
+        heading_pattern = re.compile(r'^(#{1,6})\s+(.+)$', re.MULTILINE)
+        sections = []
+        last_end = 0
+
+        for match in heading_pattern.finditer(text):
+            # Add text before this heading as part of previous section (if any)
+            if match.start() > last_end:
+                sections.append((None, text[last_end:match.start()].strip()))
+
+            level = len(match.group(1))
+            heading_text = match.group(2).strip()
+            sections.append((heading_text, heading_text))
+            last_end = match.end()
+
+        # Add remaining text after last heading
+        if last_end < len(text):
+            sections.append((None, text[last_end:].strip()))
+
+        # Now build pages from sections, combining small ones
+        pages = []
+        current_page = 1
+        current_words: list[str] = []
+
+        for heading, section_text in sections:
+            section_text = section_text.strip()
+            if not section_text:
+                continue
+
+            words = section_text.split()
+
+            for word in words:
+                current_words.append(word)
+                if len(current_words) >= self.WORDS_PER_PAGE:
+                    pages.append(
+                        ExtractedPage(
+                            page_number=current_page,
+                            text=" ".join(current_words),
+                            metadata={"type": "markdown_section"},
+                        )
+                    )
+                    current_words = []
+                    current_page += 1
+
+        if current_words:
+            pages.append(
+                ExtractedPage(
+                    page_number=current_page,
+                    text=" ".join(current_words),
+                    metadata={"type": "markdown_section"},
+                )
+            )
+
+        if not pages:
+            pages.append(ExtractedPage(page_number=1, text="", metadata={"type": "empty_text"}))
+
+        return pages
+
+    def _segment_text_by_words(self, text: str) -> list[ExtractedPage]:
+        """Segment plain text by word thresholds."""
+        words = text.split()
+        if not words:
+            return [ExtractedPage(page_number=1, text="", metadata={"type": "empty_text"})]
+
+        pages = []
+        current_page = 1
+        chunk_words: list[str] = []
+
+        for word in words:
+            chunk_words.append(word)
+            if len(chunk_words) >= self.WORDS_PER_PAGE:
+                pages.append(
+                    ExtractedPage(
+                        page_number=current_page,
+                        text=" ".join(chunk_words),
+                        metadata={"type": "text_section"},
+                    )
+                )
+                chunk_words = []
+                current_page += 1
+
+        if chunk_words:
+            pages.append(
+                ExtractedPage(
+                    page_number=current_page,
+                    text=" ".join(chunk_words),
+                    metadata={"type": "text_section"},
+                )
+            )
+
+        return pages

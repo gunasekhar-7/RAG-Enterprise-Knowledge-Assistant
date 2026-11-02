@@ -1,57 +1,46 @@
+# tests/conftest.py
+import asyncio
 import uuid
-from collections.abc import AsyncGenerator
 from datetime import datetime, timezone
-from unittest.mock import MagicMock
+from typing import AsyncGenerator
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from httpx import AsyncClient, ASGITransport
 
-# Mock celery task BEFORE importing app to prevent Redis connection during tests
-import sys
-from unittest.mock import MagicMock
+# Set test environment variables before importing app
+import os
+os.environ["ENVIRONMENT"] = "testing"
+os.environ["JWT_SECRET"] = "test-secret-key-for-testing-only-32-chars!!"
+os.environ["POSTGRES_HOST"] = "localhost"
+os.environ["POSTGRES_PORT"] = "5432"
+os.environ["POSTGRES_DB"] = "rag_knowledge_db"
+os.environ["POSTGRES_USER"] = "postgres"
+os.environ["POSTGRES_PASSWORD"] = "postgres"
+os.environ["REDIS_HOST"] = "localhost"
+os.environ["REDIS_PORT"] = "6379"
+os.environ["OPENAI_API_KEY"] = "sk-test-key"
+os.environ["LITELLM_API_KEY"] = "sk-test-key"
+os.environ["LITELLM_MODEL"] = "gpt-4o-mini"
 
-class MockCeleryTask:
-    def __init__(self):
-        self.delay = MagicMock(return_value=None)
-        self.__name__ = "process_document_task"
-        self.__module__ = "app.tasks.document_tasks"
-        self.__qualname__ = "process_document_task"
-
-mock_task = MockCeleryTask()
-
-mock_module = MagicMock()
-mock_module.__name__ = "app.tasks.document_tasks"
-mock_module.__file__ = "app/tasks/document_tasks.py"
-mock_module.process_document_task = mock_task
-
-sys.modules['app.tasks.document_tasks'] = mock_module
-
-from app.core.rate_limiter import reset_rate_limiter
-from app.core.security import create_access_token
 from app.main import app
-from app.models.db import ConversationModel, MessageModel, RefreshTokenModel, UserModel
+from app.core.config import settings
+from app.core.security import ALGORITHM, create_access_token
+from app.db.session import get_db_session
 from app.models.user import Role
+from app.models.db import (
+    UserModel, ConversationModel, MessageModel, 
+    RefreshTokenModel, DocumentModel
+)
+from sqlalchemy import select, func
 
 
-@pytest.fixture(autouse=True)
-async def _reset_rate_limiter():
-    """Reset rate limiter state before each test."""
-    await reset_rate_limiter()
-    yield
-    await reset_rate_limiter()
-
-
-@pytest.fixture
-async def client() -> AsyncGenerator[AsyncClient, None]:
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
-        yield ac
-
-
+# Mock storage for in-memory testing
 MOCK_USERS = {}  # user_id -> {"role": Role, "tenant_id": str}
 MOCK_CONVERSATIONS = {}
 MOCK_MESSAGES = []  # List of MessageModel objects
 MOCK_REFRESH_TOKENS = {}  # jti -> RefreshTokenModel
+MOCK_DOCUMENTS = {}  # document_id -> DocumentModel
 
 
 class MockResult:
@@ -60,6 +49,7 @@ class MockResult:
         self.user_exists = user_exists
         self.user_id = user_id
         self.tenant_id = tenant_id
+        self.rowcount = 0  # Default rowcount for queries that check it
 
     def _get_mock_user(self):
         import uuid
@@ -109,102 +99,18 @@ class MockDbSession:
     def __init__(self, raise_error=None):
         self.raise_error = raise_error
 
-    async def execute(self, stmt, *args, **kwargs):
-        if self.raise_error:
-            raise self.raise_error
-        from app.models.user import Role
-
-        role = Role.ADMINISTRATOR
-        user_exists = True
-        tenant_id = None
-        user_id = None
-        try:
-            # Check if this is a conversation query
-            stmt_str = str(stmt)
-            stmt_lower = stmt_str.lower()
-            if "conversations" in stmt_lower and "where" in stmt_lower:
-                # Extract conversation_id, tenant_id, user_id from the query params
-                params = stmt.compile().params
-                conv_id = None
-                req_tenant_id = None
-                req_user_id = None
-                for k, v in params.items():
-                    if "conversation" in k.lower() or ("id" in k.lower() and "tenant" not in k.lower() and "user" not in k.lower()):
-                        conv_id = str(v)
-                    if "tenant" in k.lower():
-                        req_tenant_id = str(v)
-                    if "user" in k.lower():
-                        req_user_id = str(v)
-
-                if conv_id and conv_id in MOCK_CONVERSATIONS:
-                    conversation = MOCK_CONVERSATIONS[conv_id]
-                    # Verify tenant_id and user_id match
-                    if (req_tenant_id is None or str(conversation.tenant_id) == req_tenant_id) and \
-                       (req_user_id is None or str(conversation.user_id) == req_user_id):
-                        mock_conv_result = MagicMock()
-                        mock_conv_result.scalar_one_or_none.return_value = conversation
-                        return mock_conv_result
-
-                # Conversation not found or doesn't match tenant/user
-                mock_conv_result = MagicMock()
-                mock_conv_result.scalar_one_or_none.return_value = None
-                return mock_conv_result
-
-            # Check if this is a messages query (for fetching conversation history)
-            if "messages" in stmt_lower and "where" in stmt_lower:
-                # Extract conversation_id from params
-                params = stmt.compile().params
-                conv_id = None
-                for k, v in params.items():
-                    if "conversation" in k.lower():
-                        conv_id = str(v)
-                
-                # Filter messages for this conversation
-                conv_messages = [m for m in MOCK_MESSAGES if str(m.conversation_id) == conv_id]
-                # Sort by created_at
-                conv_messages.sort(key=lambda m: m.created_at)
-                
-                mock_msg_result = MagicMock()
-                mock_msg_result.scalars.return_value.all.return_value = conv_messages
-                return mock_msg_result
-
-            # User query - extract user_id and tenant_id from params
-            params = stmt.compile().params
-            for k, v in params.items():
-                key_lower = k.lower()
-                if "sub" in key_lower or "user" in key_lower or ("id" in key_lower and "conversation" not in key_lower and "tenant" not in key_lower):
-                    user_id = str(v)
-                if "tenant" in key_lower:
-                    tenant_id = str(v)
-
-            # Get tenant_id from MOCK_USERS if not in query params
-            if user_id and user_id in MOCK_USERS and not tenant_id:
-                tenant_id = MOCK_USERS[user_id].get("tenant_id")
-
-            if user_id and user_id in MOCK_USERS:
-                role = MOCK_USERS[user_id]["role"]
-            else:
-                # User doesn't exist in our mock database
-                user_exists = False
-        except Exception as e:
-            import traceback
-            print(f"EXCEPTION in MockDbSession.execute: {e}")
-            traceback.print_exc()
-            pass
-        return MockResult(role, user_exists=user_exists, user_id=user_id, tenant_id=tenant_id)
-
     def add(self, obj):
         if self.raise_error:
             raise self.raise_error
         import uuid
-        from datetime import datetime
+        from datetime import datetime, timezone
 
         if not getattr(obj, "id", None):
             obj.id = uuid.uuid4()
         if hasattr(obj, "created_at") and not getattr(obj, "created_at", None):
             obj.created_at = datetime.now(timezone.utc)
         if hasattr(obj, "updated_at") and not getattr(obj, "updated_at", None):
-            obj.updated_at = datetime.now(timezone.utc)
+            obj.update_at = datetime.now(timezone.utc)
 
         # Store conversations in mock storage
         if isinstance(obj, ConversationModel):
@@ -215,6 +121,53 @@ class MockDbSession:
         # Store refresh tokens in mock storage
         if isinstance(obj, RefreshTokenModel):
             MOCK_REFRESH_TOKENS[str(obj.jti)] = obj
+
+    async def execute(self, stmt, *args, **kwargs):
+        if self.raise_error:
+            raise self.raise_error
+        
+        stmt_str = str(stmt).lower()
+        
+        # Handle user queries (for get_current_user) - return first user in MOCK_USERS
+        if "user" in stmt_str and "where" in stmt_str:
+            # Get first user from MOCK_USERS as fallback
+            user = None
+            for uid, user_info in MOCK_USERS.items():
+                user = UserModel(
+                    id=uuid.UUID(uid),
+                    email=f"{user_info['role'].value.lower()}@example.com",
+                    full_name=f"Mock {user_info['role'].value} User",
+                    role=user_info["role"],
+                    tenant_id=uuid.UUID(user_info["tenant_id"]),
+                    is_active=True,
+                    hashed_password="mock_hash",
+                )
+                break
+            
+            result = MagicMock()
+            result.scalar_one_or_none.return_value = user
+            result.rowcount = 1 if user else 0
+            result.scalars.return_value.first.return_value = user
+            result.scalars.return_value.all.return_value = [user] if user else []
+            return result
+        
+        # Return a MagicMock that acts like a result with rowcount
+        result = MagicMock()
+        result.scalar_one_or_none.return_value = None
+        result.rowcount = 5  # Default count for scalar queries
+        result.scalars.return_value.all.return_value = []
+        return result
+
+    async def scalar(self, stmt, *args, **kwargs):
+        """Handle scalar queries like select(func.count(...))."""
+        if self.raise_error:
+            raise self.raise_error
+        
+        # For count queries, return a mock count
+        stmt_str = str(stmt).lower()
+        if "count" in stmt_str or "sum" in stmt_str:
+            return 5  # Mock count
+        return 0
 
     def add_all(self, objs):
         for obj in objs:
@@ -266,19 +219,26 @@ class MockRedis:
 
         if tokens_to_add > 0:
             bucket["tokens"] = min(limit, bucket["tokens"] + tokens_to_add)
-            bucket["last_refill"] += tokens_to_add / refill_rate
 
-        reset_at = bucket["last_refill"] + window_seconds
-
-        if bucket["tokens"] > 0:
+        if bucket["tokens"] >= 1:
             bucket["tokens"] -= 1
-            return [bucket["tokens"], reset_at]
-        else:
-            return [-1, reset_at]
+            return [bucket["tokens"], now + window_seconds]
+        return [-1, now + window_seconds]
 
-    async def delete(self, key):
-        if key in self.data:
-            del self.data[key]
+    async def incr(self, key):
+        if key not in self.data:
+            self.data[key] = 0
+        self.data[key] += 1
+        return self.data[key]
+
+    async def expire(self, key, seconds):
+        pass
+
+    async def get(self, key):
+        return self.data.get(key)
+
+    async def set(self, key, value, ex=None):
+        self.data[key] = value
 
 
 async def mock_from_url(*args, **kwargs):
@@ -319,6 +279,7 @@ app.dependency_overrides[get_db_session] = lambda: MockDbSession()
 # Initialize app state for reranker to prevent AttributeError in tests
 app.state.reranker = MagicMock()
 
+
 def _get_auth_headers(role) -> dict[str, str]:
     user_id = str(uuid.uuid4())
     tenant_id = str(uuid.uuid4())
@@ -332,6 +293,12 @@ def _get_auth_headers(role) -> dict[str, str]:
         }
     )
     return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.fixture
+async def client() -> AsyncGenerator[AsyncClient, None]:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+        yield ac
 
 
 @pytest.fixture

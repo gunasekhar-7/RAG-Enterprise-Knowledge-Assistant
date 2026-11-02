@@ -1,0 +1,543 @@
+{
+  "info": {
+    "name": "RAG Enterprise Knowledge Assistant — Authenticated Workflow",
+    "description": "Exercises the main authenticated workflow: login, create conversation, upload a document, poll processing, search, ask a question (non-streaming), and ask a question (streaming). All credentials are placeholders — set the collection variables `email` and `password` before running. No secrets are committed in this file.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+    "_postman_isSubFolder": false
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://localhost:8000",
+      "type": "string",
+      "description": "Backend root (no /api/v1 suffix — the paths below include it)."
+    },
+    {
+      "key": "email",
+      "value": "",
+      "type": "string",
+      "description": "PLACEHOLDER — set to a real user, e.g. the demo manager seeded by `make seed`."
+    },
+    {
+      "key": "password",
+      "value": "",
+      "type": "string",
+      "description": "PLACEHOLDER — set to the account password. Nothing is pre-filled."
+    },
+    {
+      "key": "accessToken",
+      "value": "",
+      "type": "string",
+      "description": "Populated automatically by the login request's test script."
+    },
+    {
+      "key": "conversationId",
+      "value": "",
+      "type": "string",
+      "description": "Populated automatically by the Create Conversation request."
+    },
+    {
+      "key": "documentId",
+      "value": "",
+      "type": "string",
+      "description": "Populated automatically by the Upload Document request."
+    },
+    {
+      "key": "filePath",
+      "value": "data/sample_documents/HR_Policy_2026.md",
+      "type": "string",
+      "description": "PLACEHOLDER — path to a local file on the machine running the collection. Must be PDF, DOCX, TXT, or MD under 25MB."
+    },
+    {
+      "key": "question",
+      "value": "What is the policy for carrying over unused vacation days?",
+      "type": "string",
+      "description": "Question used by the chat requests."
+    },
+    {
+      "key": "tenantId",
+      "value": "00000000-0000-0000-0000-000000000001",
+      "type": "string",
+      "description": "Demo tenant seeded by backend/scripts/seed_db.py. Not required: every request is scoped to the caller's own tenant server-side, so this is informational."
+    }
+  ],
+  "item": [
+    {
+      "name": "0. Health Checks",
+      "description": "Unauthenticated. Use these to confirm the stack is up before running the authenticated flow. Note: /docs and /redoc only exist when ENVIRONMENT=development.",
+      "item": [
+        {
+          "name": "GET /health/live",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/health/live",
+              "host": ["{{baseUrl}}"],
+              "path": ["health", "live"]
+            },
+            "description": "Liveness — defined in backend/app/main.py, NOT in health.py. Returns 200 whenever the process is running."
+          }
+        },
+        {
+          "name": "GET /health/ready",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/health/ready",
+              "host": ["{{baseUrl}}"],
+              "path": ["health", "ready"]
+            },
+            "description": "Readiness — checks PostgreSQL connectivity, Redis, and whether the FlashRank reranker finished initialising. Returns 503 if any check fails. Wait for this to be 200 before uploading/querying, otherwise retrieval fails."
+          }
+        }
+      ]
+    },
+    {
+      "name": "1. Authenticate",
+      "description": "Login is form-urlencoded, not JSON. The test script stores accessToken and also prints the token expiry shown in the response.",
+      "item": [
+        {
+          "name": "POST /auth/login",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Persist the access token for every later request.",
+                  "const body = pm.response.json();",
+                  "pm.expect(body.access_token, 'response contains access_token').to.be.a('string');",
+                  "pm.collectionVariables.set('accessToken', body.access_token);",
+                  "",
+                  "// expires_in is seconds, as declared by the response schema.",
+                  "pm.test('access token expires within 1 hour', () => {",
+                  "  pm.expect(body.expires_in).to.be.at.most(3600);",
+                  "});",
+                  "",
+                  "console.log('Logged in as', pm.collectionVariables.get('email'), '| token TTL', body.expires_in, 's');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/x-www-form-urlencoded",
+                "description": "Required. A JSON body returns 422."
+              }
+            ],
+            "body": {
+              "mode": "urlencoded",
+              "urlencoded": [
+                { "key": "username", "value": "{{email}}", "description": "Collection variable — placeholder, set before running." },
+                { "key": "password", "value": "{{password}}", "description": "Collection variable — placeholder, set before running." }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/login",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "auth", "login"]
+            },
+            "description": "Rate limited to RATE_LIMIT_AUTH_IP (default 10/min per IP). Repeated failures return 401, then 429 once the IP budget is spent."
+          }
+        },
+        {
+          "name": "GET /auth/me",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{accessToken}}",
+                "description": "Uses the token captured by the login test script."
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/me",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "auth", "me"]
+            },
+            "description": "Confirms the token works and reports the user's role. The role governs which document/admin calls below are permitted."
+          }
+        }
+      ]
+    },
+    {
+      "name": "2. Conversation",
+      "description": "Chat turns require a conversation ID first.",
+      "item": [
+        {
+          "name": "POST /chat/conversations",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "pm.collectionVariables.set('conversationId', body.conversation_id);",
+                  "pm.test('conversation created with id', () => {",
+                  "  pm.expect(body.conversation_id).to.be.a('string').and.not.empty;",
+                  "});",
+                  "console.log('Conversation:', body.conversation_id);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{accessToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/chat/conversations",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "chat", "conversations"]
+            },
+            "description": "Creates a conversation titled \"New Chat\" within the caller's tenant. Rate limited to RATE_LIMIT_CHAT_MESSAGE_USER (10/min)."
+          }
+        }
+      ]
+    },
+    {
+      "name": "3. Document Ingestion",
+      "description": "Requires Manager or Administrator role. Upload returns 202 — processing happens in a Celery worker, so poll the job endpoint before querying anything.",
+      "item": [
+        {
+          "name": "POST /documents/upload",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "if (body.document_id) pm.collectionVariables.set('documentId', body.document_id);",
+                  "pm.test('upload accepted with 202', () => pm.response.to.have.status(202));",
+                  "pm.test('document queued for processing', () => {",
+                  "  pm.expect(['queued', 'processing']).to.include(body.status);",
+                  "});",
+                  "console.log('Uploaded', body.filename, '->', body.document_id, '(', body.status, ')');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{accessToken}}"
+              }
+            ],
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": "{{filePath}}",
+                  "description": "Local file selected via the collection variable. Accepted: PDF, DOCX, TXT, MD. Max 25MB. Note the backend enforces a SHA-256 uniqueness rule — re-uploading a byte-identical file returns 409."
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/documents/upload",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "documents", "upload"]
+            },
+            "description": "403 if the caller is an Employee. 415 for an unsupported content type, 413 if over the size cap, 409 for a duplicate SHA-256. Rate limited to RATE_LIMIT_UPLOAD_USER (5/min)."
+          }
+        },
+        {
+          "name": "GET /documents/{id}/job  (poll)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "const status = body.status;",
+                  "pm.test('document finished processing', () => {",
+                  "  ['completed', 'failed'].toContain(status);",
+                  "});",
+                  "// Retry automatically while the Celery worker is still busy.",
+                  "if (status === 'queued' || status === 'processing') {",
+                  "  setTimeout(() => pm.execution.setNextRequest('GET /documents/{id}/job  (poll)'), 2000);",
+                  "}",
+                  "if (status === 'completed') {",
+                  "  console.log('Completed with', body.token_count, 'tokens indexed');",
+                  "}",
+                  "if (status === 'failed') {",
+                  "  console.error('Processing failed:', body.error_message);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{accessToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/documents/{{documentId}}/job",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "documents", "{{documentId}}", "job"]
+            },
+            "description": "Poll this until status leaves processing. A document stuck in 'processing' usually means the Celery worker is down, or OPENAI_API_KEY is invalid so embedding generation fails."
+          }
+        },
+        {
+          "name": "POST /documents/{id}/retry",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": "{{accessToken}}"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{accessToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/documents/{{documentId}}/retry",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "documents", "{{documentId}}", "retry"]
+            },
+            "description": "Only useful when the document is in 'failed'. Re-enqueues the ingestion task. Note: unlike upload, this route has NO role check (Depends(get_current_user) only), so any authenticated user may retry. Run the poll above again afterwards."
+          }
+        }
+      ]
+    },
+    {
+      "name": "4. Query",
+      "description": "Search runs retrieval only. Chat runs the full RAG pipeline including generation.",
+      "item": [
+        {
+          "name": "POST /search",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{accessToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"query\": \"{{question}}\",\n  \"top_k\": 5\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/search",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "search"]
+            },
+            "description": "No LLM call — returns raw chunks with scores. Use this to debug retrieval in isolation before blaming the generator. Rate limited to RATE_LIMIT_SEARCH_USER (20/min)."
+          }
+        },
+        {
+          "name": "POST .../messages  (non-streaming)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "const citations = body.citations || [];",
+                  "pm.test('answer produced', () => pm.expect(body.answer).to.be.a('string'));",
+                  "pm.test('answer is grounded in at least one citation', () => {",
+                  "  pm.expect(citations.length).to.be.greaterThan(0);",
+                  "});",
+                  "pm.test('insufficient_information flag is a boolean', () => {",
+                  "  pm.expect(body.insufficient_information).to.be.a('boolean');",
+                  "});",
+                  "console.log('insufficient_information =', body.insufficient_information, '| citations =', citations.length);",
+                  "// This is the trail an external reviewer should check: every answer must",
+                  "// point back to a chunk that exists in the corpus.",
+                  "citations.forEach((c, i) => console.log(`  [${i + 1}] ${c.source_name} :: ${c.chunk_id}`));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{accessToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"message\": \"{{question}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/chat/conversations/{{conversationId}}/messages",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "chat", "conversations", "{{conversationId}}", "messages"]
+            },
+            "description": "Full pipeline: guardrail validation -> history recall -> query rewrite -> hybrid retrieval -> RRF -> rerank -> generation -> citation grading -> persist. This is the only chat route that WRITES the message pair to the database."
+          }
+        },
+        {
+          "name": "POST .../messages/stream  (SSE)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{accessToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"message\": \"{{question}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/chat/conversations/{{conversationId}}/messages/stream",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "chat", "conversations", "{{conversationId}}", "messages", "stream"]
+            },
+            "description": "Returns text/event-stream: a series of `data: {\"type\":\"text\",\"delta\":\"…\"}` frames, then `data: {\"type\":\"metadata\",…}` with citations, then `data: {\"type\":\"done\"}`. KNOWN LIMITATION: this route does not persist the messages, so turns sent here will NOT appear in GET /chat/conversations/{id} afterwards."
+          }
+        }
+      ]
+    },
+    {
+      "name": "5. Verify History",
+      "description": "Confirms what the server actually persisted.",
+      "item": [
+        {
+          "name": "GET /chat/conversations/{id}",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{accessToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/chat/conversations/{{conversationId}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "chat", "conversations", "{{conversationId}}"]
+            },
+            "description": "Expected result: the non-streaming turn from step 4 is present; the streamed turn is NOT (see the streaming caveat). This is the check that makes the limitation visible rather than theoretical."
+          }
+        },
+        {
+          "name": "GET /chat/conversations",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{accessToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/chat/conversations?limit=50&offset=0",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "chat", "conversations"],
+              "query": [
+                { "key": "limit", "value": "50", "description": "Max 100." },
+                { "key": "offset", "value": "0" }
+              ]
+            },
+            "description": "Lists the caller's conversations, most recently updated first."
+          }
+        }
+      ]
+    },
+    {
+      "name": "6. Delete (optional teardown)",
+      "description": "Optional cleanup. Deleting a conversation also removes its messages.",
+      "item": [
+        {
+          "name": "DELETE /chat/conversations/{id}",
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{accessToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/chat/conversations/{{conversationId}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "chat", "conversations", "{{conversationId}}"]
+            },
+            "description": "Returns 204. There is deliberately NO document delete request in this collection because the backend exposes no such route — see docs/api-reference.md."
+          }
+        }
+      ]
+    }
+  ],
+  "auth": {
+    "type": "bearer",
+    "bearer": "{{accessToken}}"
+  },
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Guard: fail fast with a clear message if the caller never set the placeholders.",
+          "const required = ['baseUrl', 'email', 'password'];",
+          "required.forEach((k) => {",
+          "  if (!pm.collectionVariables.get(k)) {",
+          "    throw new Error(`Collection variable \"${k}\" is empty. Set it before running this collection.`);",
+          "  }",
+          "});",
+          "if (!pm.collectionVariables.get('accessToken')) {",
+          "  console.warn('No access token yet — run request 1 (Authenticate) first.');",
+          "}"
+        ]
+      }
+    }
+  ]
+}

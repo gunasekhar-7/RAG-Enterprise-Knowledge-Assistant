@@ -10,14 +10,15 @@ from sqlalchemy.future import select
 
 from app.core.config import settings
 from app.core.exceptions import ValidationError
-from app.db.session import Base, engine
+from app.db.session import Base
 from app.rag.models import ChunkMetadata, DocumentChunk
 from app.rag.vectorstore.base import BaseVectorStore, SearchResult
 
 logger = structlog.get_logger(__name__)
-from app.core.metrics import RETRIEVAL_LATENCY
-from app.core.logging import request_id_ctx_var
 import time
+
+from app.core.logging import request_id_ctx_var
+from app.core.metrics import RETRIEVAL_LATENCY
 
 
 class ChunkORM(Base):
@@ -37,6 +38,8 @@ class ChunkORM(Base):
 
     # Vector dimension is set from configuration
     embedding = Column(Vector(settings.VECTOR_DIM), nullable=False)
+    embedding_model = Column(String, nullable=True)
+    embedding_dimension = Column(Integer, nullable=True)
 
 
 class PGVectorStore(BaseVectorStore):
@@ -79,19 +82,24 @@ class PGVectorStore(BaseVectorStore):
             section_heading=chunk.metadata.section_heading,
             custom_metadata=chunk.metadata.custom_metadata,
             embedding=chunk.embedding,
+            embedding_model=chunk.metadata.embedding_model,
+            embedding_dimension=chunk.metadata.embedding_dimension,
         )
 
     def _to_domain(self, orm_obj: ChunkORM) -> DocumentChunk:
         metadata = ChunkMetadata(  # type: ignore
-            document_id=orm_obj.document_id,  # type: ignore
-            tenant_id=orm_obj.tenant_id,  # type: ignore
+            document_id=orm_obj.document_id,
+            tenant_id=orm_obj.tenant_id,
             chunk_index=int(orm_obj.chunk_id.split("_c")[-1]),
-            page_number=orm_obj.page_number,  # type: ignore
-            filename=orm_obj.filename,  # type: ignore
-            section_heading=orm_obj.section_heading,  # type: ignore
+            page_number=orm_obj.page_number,
+            page_end=orm_obj.page_number,  # Default to same as start
+            section_heading=orm_obj.section_heading,
+            filename=orm_obj.filename,
             token_count=0,  # Not preserved in this basic schema, would add if needed
             char_count=len(orm_obj.text),
-            custom_metadata=orm_obj.custom_metadata,  # type: ignore
+            custom_metadata=orm_obj.custom_metadata,
+            embedding_model=orm_obj.embedding_model,
+            embedding_dimension=orm_obj.embedding_dimension,
         )
         return DocumentChunk(
             chunk_id=orm_obj.chunk_id,  # type: ignore

@@ -1,0 +1,75 @@
+[
+  {
+    "id": "eval_001",
+    "document_ids": [
+      "guardrails"
+    ],
+    "question": "What does the input validator check for in user messages?",
+    "expected_answer": "The input validator checks for security violations, empty queries, and message length limits.",
+    "source_chunk_ids": [
+      "input_validator"
+    ],
+    "answerability": "answerable",
+    "question_type": "direct_fact",
+    "difficulty": "easy",
+    "category": "guardrails"
+  },
+  {
+    "id": "eval_005",
+    "document_ids": [
+      "nonexistent"
+    ],
+    "question": "What is the exact page count of the confidential document X?",
+    "expected_answer": "The question cannot be answered from the available context.",
+    "source_chunk_ids": [],
+    "answerability": "unanswerable",
+    "question_type": "unanswerable",
+    "difficulty": "easy",
+    "category": "general"
+  },
+  {
+    "id": "eval_016",
+    "document_ids": [
+      "chunker"
+    ],
+    "question": "What are the default chunk size and overlap settings?",
+    "expected_answer": "Default chunk size is 512 tokens with 64 tokens overlap",
+    "source_chunk_ids": [
+      "chunker"
+    ],
+    "answerability": "answerable",
+    "question_type": "direct_fact",
+    "difficulty": "medium",
+    "category": "chunker"
+  },
+  {
+    "id": "eval_024",
+    "document_ids": [
+      "conversation"
+    ],
+    "question": "How many previous messages are retained in conversation context?",
+    "expected_answer": "The last 4 messages are retained in conversation context for the retrieval pipeline.",
+    "source_chunk_ids": [
+      "conversation"
+    ],
+    "answerability": "answerable",
+    "question_type": "direct_fact",
+    "difficulty": "easy",
+    "category": "conversation"
+  },
+  {
+    "id": "eval_026",
+    "document_ids": [
+      "context"
+    ],
+    "question": "What is the maximum context token budget for the LLM generation?",
+    "expected_answer": "The maximum context token budget is 4000 tokens, configurable via LLM_MAX_TOKENS.",
+    "source_chunk_ids": [
+      "context"
+    ],
+    "answerability": "answerable",
+    "question_type": "direct_fact",
+    "difficulty": "easy",
+    "category": "context"
+  }
+]

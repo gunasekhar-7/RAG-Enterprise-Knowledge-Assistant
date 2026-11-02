@@ -18,13 +18,13 @@ def create_mock_parsed_document(pages_content: list[str]) -> ParsedDocument:
         mime_type="application/pdf",
         file_size_bytes=1024,
         sha256_hash="e" * 64,
-        custom_metadata={"department": "HR", "classification": "Internal"},
+        custom_metadata={"department": "HR", "classification": "Internal", "tenant_id": "00000000-0000-0000-0000-000000000001"},
     )
     return ParsedDocument(
         id=doc_id,
         metadata=meta,
         pages=pages,
-        storage_key=f"raw/default/{doc_id}/v1/Remote_Work_Policy.pdf",
+        storage_key=f"raw/00000000-0000-0000-0000-000000000001/{doc_id}/v1/Remote_Work_Policy.pdf",
     )
 
 
