@@ -1,8 +1,11 @@
 # RAG Enterprise Knowledge Assistant
 
-[![CI/CD](https://github.com/username/rag-enterprise-assistant/actions/workflows/main.yml/badge.svg)](https://github.com/username/rag-enterprise-assistant)
+[![CI/CD](https://github.com/gunasekhar-7/RAG-Enterprise-Knowledge-Assistant/actions/workflows/main.yml/badge.svg)](https://github.com/gunasekhar-7/RAG-Enterprise-Knowledge-Assistant)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/downloads/release/python-3120/)
+[![Hit@5: 80%](https://img.shields.io/badge/Hit%405-80%25-brightgreen)](data/evaluation_results.json)
+[![MRR: 0.80](https://img.shields.io/badge/MRR-0.80-blue)](data/evaluation_results.json)
+[![295 Tests](https://img.shields.io/badge/Tests-295-orange)](backend/tests/)
 
 RAG Enterprise Knowledge Assistant is a production-ready, multi-tenant conversational AI platform that securely ingests and processes organizational documents (PDF, DOCX, TXT, MD) and enables employees to query that internal knowledge base using natural language. It implements a hybrid retrieval pipeline combining vector similarity search with keyword full-text search, fused via Reciprocal Rank Fusion and refined through cross-encoder reranking, then generates grounded answers with source citations using an external LLM — all while enforcing tenant isolation, role-based access control, and input guardrails against prompt injection.
 
@@ -12,8 +15,8 @@ RAG Enterprise Knowledge Assistant is a production-ready, multi-tenant conversat
 
 ```bash
 # 1. Clone and configure
-git clone https://github.com/username/rag-enterprise-assistant.git
-cd rag-enterprise-assistant
+git clone https://github.com/gunasekhar-7/RAG-Enterprise-Knowledge-Assistant.git
+cd RAG-Enterprise-Knowledge-Assistant
 cp .env.example .env
 # Edit .env and set: OPENAI_API_KEY=sk-your-real-key
 
@@ -40,22 +43,23 @@ make demo
 
 ## Table of Contents
 
-1. [Key Capabilities](#key-capabilities)
-2. [Architecture Overview](#architecture-overview)
-3. [Service Responsibilities](#service-responsibilities)
-4. [Data Flow](#data-flow)
-5. [Query Sequence Diagram](#query-sequence-diagram)
-6. [Document Ingestion Sequence](#document-ingestion-sequence)
-7. [Environment Configuration](#environment-configuration)
-8. [Development Setup](#development-setup)
-9. [Testing](#testing)
-10. [Results](#results)
-11. [API Reference](#api-reference)
-12. [Troubleshooting](#troubleshooting)
-13. [Architecture Decision Records (ADRs)](#architecture-decision-records-adrs)
-14. [Supported File Formats](#supported-file-formats)
-15. [Limitations](#limitations)
-16. [Repository Structure](#repository-structure)
+1. [Quality Metrics (Measured)](#quality-metrics-measured)
+2. [Key Capabilities](#key-capabilities)
+3. [Architecture Overview](#architecture-overview)
+4. [Service Responsibilities](#service-responsibilities)
+5. [Data Flow](#data-flow)
+6. [Query Sequence Diagram](#query-sequence-diagram)
+7. [Document Ingestion Sequence](#document-ingestion-sequence)
+8. [Environment Configuration](#environment-configuration)
+9. [Development Setup](#development-setup)
+10. [Testing](#testing)
+11. [Results](#results)
+12. [API Reference](#api-reference)
+13. [Troubleshooting](#troubleshooting)
+14. [Architecture Decision Records (ADRs)](#architecture-decision-records-adrs)
+15. [Supported File Formats](#supported-file-formats)
+16. [Limitations](#limitations)
+17. [Repository Structure](#repository-structure)
 
 **Detailed documentation:**
 
@@ -66,6 +70,20 @@ make demo
 - [DEMO_OUTLINE.md](DEMO_OUTLINE.md) — two-to-three-minute workflow demo outline
 - [TECHNICAL_SUMMARY.md](TECHNICAL_SUMMARY.md) — engineering challenges, experiments, what worked/failed, lessons learned
 - [RESUME_BULLETS.md](RESUME_BULLETS.md) — up to three concise resume bullets using verified, reproducible metrics only
+
+---
+
+## Quality Metrics (Measured)
+
+| Metric | Value | Dataset | Details |
+|--------|-------|---------|---------|
+| **Retrieval Hit@5** | **80%** | 25 questions (20 answerable + 5 negative) | Hybrid + Reranker on HR Policy corpus |
+| **Mean Reciprocal Rank (MRR)** | **0.80** | Same | Across all 4 architectures |
+| **Avg Latency (Hybrid+Reranker)** | **137 ms** | Same | Includes cross-encoder reranking |
+| **Test Coverage** | **295 tests** | 34 test files | Unit + integration + API |
+
+> **Source:** [`data/evaluation_results.json`](data/evaluation_results.json) — 100 evaluation rows (4 architectures × 25 questions).  
+> **Caveat:** The golden dataset is small (25 questions) and easy — all 4 architectures score identically, so this serves as a regression guard, not a benchmark. See [Results](#results) for full analysis.
 
 ---
 
@@ -493,8 +511,8 @@ All variables defined in `backend/app/core/config.py`, with a reference template
 
 ```bash
 # Clone
-git clone https://github.com/username/rag-enterprise-assistant.git
-cd rag-enterprise-assistant
+git clone https://github.com/gunasekhar-7/RAG-Enterprise-Knowledge-Assistant.git
+cd RAG-Enterprise-Knowledge-Assistant
 
 # Configure
 cp .env.example .env
